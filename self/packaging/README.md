@@ -78,20 +78,20 @@ things a bare-metal run exercises differently.
 Automated: pushing a tag `v*` runs [.github/workflows/release.yml](../../.github/workflows/release.yml),
 which builds the flatpak on the freedesktop 25.08 runtime, attaches the
 bundle to the GitHub release, unpacks it into an app tree, and publishes to
-Orchard with `orchard-publish` (built from Orchard's pinned v0.1.2): the
-app tree goes to `ghcr.io/letdown2491/riddim-flatpak` as an OCI image and
-three Nostr events are signed and sent (listing 32267, release 30063, asset
-3063 pinning the image digest). Secrets it needs:
+Orchard with `orchard-publish` (built from Orchard's pinned v0.3.0): the
+prepared trees go to `ghcr.io/letdown2491/riddim-flatpak` as OCI images and
+the events are signed and sent in one pass (listing 32267, release 30063,
+asset events 3063 pinning the image digests). Secrets it needs:
 
 - `ORCHARD_NSEC`: the publisher's Nostr key. Never in the repo.
 - ghcr pushes use the workflow's `GITHUB_TOKEN` (packages:write); the first
   push creates the package and it must be flipped to **public** once (Orchard
   cannot pull a private image).
 
-`orchard.txt` at the repo root is written by `--prove` on the x86_64
-publish leg and names the publisher npub, so Orchard shows the repository
-link as verified: keep it in step with the signing key. It needs the
-repository public.
+`orchard.txt` at the repo root is written by `--prove` on the publish job
+and names the publisher npub, so Orchard shows the repository link as
+verified: keep it in step with the signing key. It needs the repository
+public.
 
 Manual (any machine with flatpak + ostree, for re-publishing without a tag):
 

@@ -2,18 +2,19 @@
 # the bundles to the GitHub release, then publishes to Orchard (the Nostr
 # flatpak store, github.com/Letdown2491/orchard) with orchard-publish.
 #
-# One listing, both architectures, mirroring orchard's own self-publish and
-# backchat's release: each runner builds its own arch and signs its own
-# asset (per-arch `d` tag and registry tag), while the listing declaring
-# coverage for both is identical from either leg, so the relays dedupe it.
+# One listing, both architectures: each build leg stages its own arch's
+# tree; the publish job then prepares each tree with its own --arch and
+# signs the listing once, with both prepared assets. One signing run is
+# required, not a choice: the pinned orchard-publish refuses to sign a
+# listing whose assets do not cover every declared platform.
 #
 # Secrets:
 #   ORCHARD_NSEC            the publisher's Nostr key (never in the repo)
 #   GITHUB_TOKEN            ghcr push (packages:write) and the orchard.txt
 #                           proof write (--prove, contents:write)
 #
-# The proof file (orchard.txt at the repo root) is written by --prove on the
-# x86_64 publish leg: it names the publisher npub, and Orchard reads it to
+# The proof file (orchard.txt at the repo root) is written by --prove on
+# the publish job: it names the publisher npub, and Orchard reads it to
 # show the repository link as verified. It needs the repository public.
 
 name: release
@@ -28,11 +29,12 @@ permissions:
 env:
   APP_ID: io.github.Letdown2491.riddim
   # orchard's publish tool, pinned: tag + expected commit (a moved tag fails
-  # the build instead of building something else). TODO: bump to the tag that
-  # carries the screenshots feature (listings grow `screenshot` tags; older
-  # pins still publish, silently without them).
-  ORCHARD_TAG: v0.1.2
-  ORCHARD_COMMIT: 087940634e83b436f96591fec4a5cc193c704383
+  # the build instead of building something else). v0.3.0 only signs a
+  # listing whose assets cover every declared platform (hence one publish
+  # job, not a per-arch matrix) and carries the screenshots feature
+  # (`screenshot` tags on the listing).
+  ORCHARD_TAG: v0.3.0
+  ORCHARD_COMMIT: f2e4635cb44722f104c4fd28d86616f114baf157
   REGISTRY: ghcr.io/letdown2491/riddim-flatpak
 
 jobs:
@@ -115,19 +117,9 @@ jobs:
 
   orchard:
     needs: flatpak
-    strategy:
-      # one publish leg per arch, mirroring the build matrix. needs holds
-      # each leg for the whole build matrix: a failed arch publishes
-      # nothing, which is the right shape for a release
-      matrix:
-        include:
-          - arch: linux-x86_64
-            runner: ubuntu-24.04
-            prove: true
-          - arch: linux-aarch64
-            runner: ubuntu-24.04-arm
-            prove: false
-    runs-on: ${{ matrix.runner }}
+    # needs holds the publish for the whole build matrix: a failed arch
+    # publishes nothing, which is the right shape for a release
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -135,32 +127,51 @@ jobs:
         id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Download the staged tree
-        uses: actions/download-artifact@v4
-        with:
-          name: app-tree-${{ matrix.arch }}
-
       - name: Build orchard-publish from Orchard's pinned tag
         run: |
           git clone --quiet --depth 1 --branch "$ORCHARD_TAG" \
             https://github.com/Letdown2491/orchard /tmp/orchard
           test "$(git -C /tmp/orchard rev-parse HEAD)" = "$ORCHARD_COMMIT"
-          rustup toolchain install stable --profile minimal
-          # build from the clone's own directory: cargo reads
-          # .cargo/config.toml from the CWD chain, and riddim's checkout
-          # config must never leak into the publisher's build
+          # the clone pins its toolchain via rust-toolchain.toml; rustup
+          # auto-installs it. Build from the clone's own directory: cargo
+          # reads .cargo/config.toml from the CWD chain, and riddim's
+          # checkout config must never leak into the publisher's build
           cd /tmp/orchard
-          cargo +stable build --release --locked -p orchard-publish
-          sudo install -m755 target/release/orchard-publish \
-            /usr/local/bin/orchard-publish
+          cargo install --locked --path crates/orchard-publish
 
-      - name: Unpack the staged tree
+      - name: Download the staged trees
+        uses: actions/download-artifact@v4
+        with:
+          pattern: app-tree-*
+          path: trees
+
+      - name: Prepare both trees (no key, no network)
+        # one prepare per arch, from that arch's staged tree; --arch also
+        # overrides the manifest's arch, which the prepared asset records
+        # and the runtime string is rewritten to match. ORCHARD_PUBLISH_VERSION
+        # must match the signing run's, or the coverage check sees two
+        # different versions and fails.
+        env:
+          ORCHARD_PUBLISH_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          mkdir -p self/tree/app-tree
-          tar -xzf app-tree.tar.gz -C self/tree/app-tree
-          ls self/tree/app-tree
+          for dir in trees/app-tree-*; do
+            arch=${dir##*/app-tree-}
+            rm -rf self/tree/app-tree
+            mkdir -p self/tree/app-tree
+            tar -xzf "$dir/app-tree.tar.gz" -C self/tree/app-tree
+            orchard-publish self/packaging/io.github.Letdown2491.riddim.publish.toml \
+              --arch "$arch" --prepare --out "prepared/$arch"
+          done
+          find prepared -type f | sort
 
       - name: Publish to Orchard (live)
+        # One signing run for both arches, passing each prepared .asset.json
+        # (its OCI layout sits beside it in --out, where the push reads it
+        # from). No --tag override: the manifest's tag "latest" stays and the
+        # publisher appends the platform itself (latest-linux-x86_64,
+        # latest-linux-aarch64); overriding it would double-append.
+        # --prove refreshes orchard.txt on the default branch so the
+        # repository link verifies in clients (the write is idempotent).
         env:
           ORCHARD_PUBLISH_VERSION: ${{ steps.ver.outputs.version }}
           ORCHARD_NSEC: ${{ secrets.ORCHARD_NSEC }}
@@ -168,15 +179,7 @@ jobs:
           ORCHARD_REGISTRY_PASSWORD: ${{ github.token }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # --arch overrides the manifest's build arch for this leg; the
-          # asset's `d` tag and the registry tag carry it, and the
-          # runtime string is rewritten to match. --prove (x86_64 leg
-          # only, the write is idempotent) refreshes orchard.txt on the
-          # default branch so the repository link verifies in clients.
-          PROVE_FLAG=""
-          if [ "${{ matrix.prove }}" = "true" ]; then PROVE_FLAG="--prove"; fi
-          cd self/packaging
-          orchard-publish "io.github.Letdown2491.riddim.publish.toml" \
-            --arch "${{ matrix.arch }}" \
-            --registry "$REGISTRY" --tag "latest-${{ matrix.arch }}" \
-            --out /tmp/orchard-out $PROVE_FLAG
+          orchard-publish self/packaging/io.github.Letdown2491.riddim.publish.toml \
+            --asset "prepared/linux-x86_64/io.github.Letdown2491.riddim-linux-x86_64.asset.json" \
+            --asset "prepared/linux-aarch64/io.github.Letdown2491.riddim-linux-aarch64.asset.json" \
+            --registry "$REGISTRY" --prove

@@ -13,13 +13,11 @@ description-file = "description.md"
 # fails to render. Absolute URL: the store fetches it over HTTP, it cannot
 # read the publisher's disk. The same raster the launcher installs.
 icon = "https://raw.githubusercontent.com/Letdown2491/riddim/main/self/packaging/io.github.Letdown2491.riddim.png"
-# Screenshots (image URLs, one `screenshot` tag each on the listing) are
-# supported from Orchard v0.2.1 (prepared in the orchard repo, not yet
-# pushed); the pinned publisher silently drops the field until then.
-# First candidate, ready to uncomment on a pin bump:
-# screenshots = [
-#     "https://raw.githubusercontent.com/Letdown2491/riddim/main/assets/riddim-liked.png",
-# ]
+# Screenshots (image URLs, one `screenshot` tag each on the listing).
+# Written by the pinned orchard-publish v0.3.0; verified in the dry run.
+screenshots = [
+    "https://raw.githubusercontent.com/Letdown2491/riddim/main/assets/riddim-liked.png",
+]
 categories = ["Audio & Video"]
 license = "MIT"
 repository = "https://github.com/Letdown2491/riddim"
@@ -30,12 +28,14 @@ homepage = "https://github.com/Letdown2491/riddim"
 version = "0.1.1"
 channel = "stable"
 arch = "linux-x86_64"
-# The listing declares coverage for both arches and is identical from
-# either publish leg (the relays dedupe it); each CI leg passes --arch
-# for its own build, which also rewrites the runtime's arch.
+# The listing declares coverage for both arches: the workflow prepares
+# each arch separately (passing --arch, which also rewrites the runtime's
+# arch) and signs the listing once with both assets — the pinned
+# publisher refuses a signing run whose assets don't cover every platform
+# here.
 platforms = ["linux-x86_64", "linux-aarch64"]
-# Keep in step with runtime-version in the flatpak manifest; the CI legs
-# rewrite the arch per build.
+# Keep in step with runtime-version in the flatpak manifest; each CI
+# prepare rewrites the arch for its tree.
 runtime = "org.freedesktop.Platform/x86_64/25.08"
 notes = "Release notes: https://github.com/Letdown2491/riddim/releases"
 
