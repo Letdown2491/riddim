@@ -8,10 +8,10 @@ use keyring::Entry;
 use rspotify::{
     AuthCodePkceSpotify, Config, Credentials, OAuth, Token,
     model::{
-        AlbumId, AlbumType, ArtistId, FullAlbum, FullArtist, FullShow, FullTrack, Id, Image,
-        Market, Page, PlayableItem, PlaylistId, SavedTrack, SearchResult, SearchType, ShowId,
-        SimplifiedAlbum, SimplifiedArtist, SimplifiedEpisode, SimplifiedPlaylist, SimplifiedShow,
-        SimplifiedTrack, TrackId,
+        AlbumId, AlbumType, ArtistId, FullAlbum, FullArtist, FullPlaylist, FullShow, FullTrack, Id,
+        Image, LibraryId, Market, Page, PlayableId, PlayableItem, PlaylistId, SavedTrack,
+        SearchResult, SearchType, ShowId, SimplifiedAlbum, SimplifiedArtist, SimplifiedEpisode,
+        SimplifiedPlaylist, SimplifiedShow, SimplifiedTrack, TrackId,
     },
     prelude::{BaseClient, OAuthClient},
     scopes,
@@ -269,6 +269,63 @@ fn status_of(error: &anyhow::Error) -> Option<u16> {
     None
 }
 
+/// Whether a failed write's status and body mean the token predates the
+/// write scopes: Spotify answers 403 with "Insufficient client scope" in
+/// the body. The fix is one browser re-approval, not a retry, so this
+/// gets a message a user can act on.
+fn is_scope_error(status: u16, body: &str) -> bool {
+    if status != 403 {
+        return false;
+    }
+    let body = body.to_lowercase();
+    body.contains("insufficient") && body.contains("scope")
+}
+
+const SCOPE_ERROR_MESSAGE: &str = "Spotify needs a one-time re-approval for playlist edits: \
+     sign out and back in from Settings to grant it";
+
+/// Maps a failed write request to an error whose message a user can act
+/// on. The 403 body is only readable here, while rspotify still holds the
+/// response — once the error is an anyhow string, the distinction is lost.
+/// Everything else passes through as itself: `gated` classifies by
+/// downcasting, so a 429 from a write must still arrive as a `ClientError`.
+/// Maps a failed write request to an error whose message a user can act
+/// on. The 403 body is only readable here, while rspotify still holds the
+/// response — once the error is an anyhow string, the distinction is lost.
+/// Non-403 errors pass through untouched: `gated` classifies them by
+/// downcasting, so a 429 from a write must still arrive as a `ClientError`.
+async fn write_error(error: rspotify::ClientError) -> anyhow::Error {
+    let scope_candidate = matches!(
+        &error,
+        rspotify::ClientError::Http(http)
+            if matches!(
+                http.as_ref(),
+                rspotify::http::HttpError::StatusCode(response)
+                    if response.status().as_u16() == 403
+            )
+    );
+    if !scope_candidate {
+        return error.into();
+    }
+    match error {
+        rspotify::ClientError::Http(http) => match *http {
+            rspotify::http::HttpError::StatusCode(response) => {
+                let body = response.text().await.unwrap_or_default();
+                if is_scope_error(403, &body) {
+                    anyhow!(SCOPE_ERROR_MESSAGE)
+                } else {
+                    // A non-scope 403 — e.g. editing someone else's
+                    // playlist. The classifiers mark any 403 as Other
+                    // either way; only the wording differs.
+                    anyhow!("Spotify rejected the edit: status code 403")
+                }
+            }
+            other => anyhow::Error::new(other),
+        },
+        other => other.into(),
+    }
+}
+
 fn convert_saved_track(saved: SavedTrack) -> Result<Option<Track>> {
     if saved.track.is_local || saved.track.id.is_none() {
         return Ok(None);
@@ -305,8 +362,17 @@ impl Spotify {
             scopes: scopes!(
                 "streaming",
                 "user-library-read",
+                // The modify scopes cover writes to playlists the user
+                // already had before riddim asked for edits: which of the
+                // two a request needs depends on the playlist's own
+                // public/private state, so both are granted up front.
+                // user-library-modify is where Spotify folded playlist
+                // follow/unfollow (the dedicated endpoints are deprecated).
+                "user-library-modify",
                 "playlist-read-private",
                 "playlist-read-collaborative",
+                "playlist-modify-private",
+                "playlist-modify-public",
                 "user-read-private"
             ),
             ..Default::default()
@@ -490,6 +556,7 @@ impl Spotify {
                     .display_name
                     .unwrap_or_else(|| profile.id.id().to_owned())
                     .into(),
+                user_id: Some(profile.id.id().to_owned()),
                 artwork_url: profile
                     .images
                     .and_then(|images| images.into_iter().next())
@@ -574,6 +641,162 @@ impl Spotify {
 
     pub async fn artist(&self, source_id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>)> {
         self.gated(self.artist_request(source_id)).await
+    }
+
+    /// Creates a playlist for the signed-in user. Private by default:
+    /// riddim manages a personal library, and private is the safe default
+    /// (Spotify's own client now does the same). Exposing one stays a
+    /// Spotify-app edit for now.
+    pub async fn create_playlist(&self, name: &str, description: Option<&str>) -> Result<Playlist> {
+        self.gated(async {
+            let user = match self.client.current_user().await {
+                Ok(user) => user,
+                Err(error) => return Err(write_error(error).await),
+            };
+            match self
+                .client
+                .user_playlist_create(user.id, name, Some(false), None, description)
+                .await
+            {
+                Ok(full) => Ok(convert_full_playlist(full)),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
+    /// Appends tracks to the end of a playlist. Spotify caps a single add
+    /// at 100 URIs, so a larger request chunks into calls (a fresh 429
+    /// between chunks trips the same gate as any other request).
+    pub async fn playlist_add_tracks(&self, source_id: &str, uris: &[String]) -> Result<()> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        let mut playable = Vec::new();
+        for uri in uris {
+            playable.push(PlayableId::Track(TrackId::from_uri(uri)?));
+        }
+        self.gated(async move {
+            for chunk in playable.chunks(100) {
+                match self
+                    .client
+                    .playlist_add_items(playlist_id.as_ref(), chunk.to_vec(), None)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => return Err(write_error(error).await),
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes every occurrence of a track. The uri-keyed removal, not a
+    /// positions-keyed one: positions go stale the moment anything else
+    /// edits the playlist, and a stale position fails the whole call.
+    pub async fn playlist_remove_track(&self, source_id: &str, uri: &str) -> Result<()> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        let playable = PlayableId::Track(TrackId::from_uri(uri)?);
+        self.gated(async move {
+            match self
+                .client
+                .playlist_remove_all_occurrences_of_items(playlist_id, [playable], None)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
+    /// Moves one track. `range_start` is its index before the move;
+    /// `insert_before` is the index it should sit at afterwards ("down"
+    /// past its new neighbor is range_start + 2).
+    pub async fn playlist_reorder_track(
+        &self,
+        source_id: &str,
+        range_start: usize,
+        insert_before: usize,
+    ) -> Result<()> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        self.gated(async move {
+            match self
+                .client
+                .playlist_reorder_items(
+                    playlist_id,
+                    Some(range_start as i32),
+                    Some(insert_before as i32),
+                    Some(1),
+                    None,
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
+    /// Renames a playlist and/or sets its description.
+    pub async fn rename_playlist(
+        &self,
+        source_id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<()> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        self.gated(async move {
+            match self
+                .client
+                .playlist_change_detail(playlist_id, Some(name), None, description, None)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
+    /// Follows or unfollows a playlist. Spotify folded the dedicated
+    /// follow endpoints into the Library API (rspotify 0.16 deprecates the
+    /// old methods), which takes playlist URIs like any other save.
+    pub async fn set_playlist_followed(&self, source_id: &str, followed: bool) -> Result<()> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        self.gated(async move {
+            let followed_result = if followed {
+                self.client
+                    .library_add([LibraryId::Playlist(playlist_id)])
+                    .await
+            } else {
+                self.client
+                    .library_remove([LibraryId::Playlist(playlist_id)])
+                    .await
+            };
+            match followed_result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
+    /// Whether the signed-in user follows a playlist, for the page
+    /// header's follow toggle.
+    pub async fn playlist_followed(&self, source_id: &str) -> Result<bool> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        self.gated(async move {
+            match self
+                .client
+                .library_contains([LibraryId::Playlist(playlist_id)])
+                .await
+            {
+                Ok(followed) => Ok(followed.first().copied().unwrap_or(false)),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
     }
 
     async fn artist_request(&self, source_id: &str) -> Result<(Artist, Vec<Track>, Vec<Album>)> {
@@ -1013,6 +1236,22 @@ fn convert_playlist(playlist: SimplifiedPlaylist) -> Playlist {
             .owner
             .display_name
             .map_or_else(|| SharedString::new_static("Spotify"), SharedString::from),
+        owner_id: Some(playlist.owner.id.id().to_owned()),
+        track_count: playlist.items.total,
+        artwork_url: artwork_url(&playlist.images),
+    }
+}
+
+fn convert_full_playlist(playlist: FullPlaylist) -> Playlist {
+    Playlist {
+        provider: Provider::Spotify,
+        source_id: playlist.id.id().to_owned(),
+        name: playlist.name.into(),
+        owner: playlist
+            .owner
+            .display_name
+            .map_or_else(|| SharedString::new_static("Spotify"), SharedString::from),
+        owner_id: Some(playlist.owner.id.id().to_owned()),
         track_count: playlist.items.total,
         artwork_url: artwork_url(&playlist.images),
     }
@@ -1140,7 +1379,7 @@ impl TokenVault {
 mod tests {
     use super::{
         ClientIdSource, Duration, ErrorKind, NotAuthorized, RateLimitGate, anyhow, artwork_url,
-        classify_error, resolve_configuration, valid_client_id,
+        classify_error, is_scope_error, resolve_configuration, valid_client_id,
     };
     use rspotify::model::Image;
 
@@ -1167,6 +1406,25 @@ mod tests {
             classify_error(&status_error(429, None)),
             ErrorKind::RateLimited { retry_after: None }
         );
+    }
+
+    #[test]
+    fn scope_errors_are_403s_with_an_insufficient_scope_body() {
+        // Spotify's wording today...
+        assert!(is_scope_error(
+            403,
+            r#"{"error":{"status":403,"message":"Insufficient client scope"}}"#
+        ));
+        // ...and the historical variant.
+        assert!(is_scope_error(403, "Insufficient or excessive scopes"));
+        // A 403 that is not about scopes: the Development Mode restriction,
+        // which reads the same status but asks for a different fix.
+        assert!(!is_scope_error(
+            403,
+            "Only the owner of this playlist can edit it"
+        ));
+        assert!(!is_scope_error(401, "Insufficient client scope"));
+        assert!(!is_scope_error(404, "not found"));
     }
 
     #[test]

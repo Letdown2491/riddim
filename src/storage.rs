@@ -784,6 +784,7 @@ mod tests {
             source_id: "list".to_owned(),
             name: "Road".into(),
             owner: "me".into(),
+            owner_id: Some("user-1".to_owned()),
             track_count: 3,
             artwork_url: None,
         };
@@ -857,6 +858,7 @@ mod tests {
             source_id: "focus".to_owned(),
             name: "Focus".into(),
             owner: "Owner".into(),
+            owner_id: None,
             track_count: 10,
             artwork_url: None,
         };

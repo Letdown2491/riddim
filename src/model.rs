@@ -124,6 +124,12 @@ pub struct Playlist {
     pub source_id: String,
     pub name: SharedString,
     pub owner: SharedString,
+    /// The owner's Spotify user id, when the API hands it over. The
+    /// display name is not identifying; this is what answers "can the
+    /// signed-in user edit this playlist". Cached-library JSON written
+    /// before the field existed parses as `None`.
+    #[serde(default)]
+    pub owner_id: Option<String>,
     pub track_count: u32,
     pub artwork_url: Option<String>,
 }
@@ -158,6 +164,11 @@ impl CachedLibrary {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UserProfile {
     pub display_name: SharedString,
+    /// The signed-in user's Spotify id, matched against `Playlist::
+    /// owner_id` to decide which playlists riddim may edit. As with the
+    /// playlist cache, older persisted profiles parse as `None`.
+    #[serde(default)]
+    pub user_id: Option<String>,
     pub artwork_url: Option<String>,
 }
 
@@ -169,7 +180,7 @@ pub struct QueueItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaKind, Track};
+    use super::{MediaKind, Playlist, Track, UserProfile};
 
     #[test]
     fn persisted_tracks_without_artist_references_still_load() {
@@ -192,5 +203,38 @@ mod tests {
         assert!(track.album_ref.is_none());
         assert_eq!(track.kind, MediaKind::Music);
         assert!(track.release_date.is_none());
+    }
+
+    #[test]
+    fn cached_playlists_from_before_owner_ids_still_load() {
+        let playlist: Playlist = serde_json::from_str(
+            r#"{
+                "provider":"spotify",
+                "source_id":"list",
+                "name":"Road",
+                "owner":"me",
+                "track_count":3,
+                "artwork_url":null
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(playlist.owner_id, None);
+        // And a fresh playlist round-trips the id through the cache JSON.
+        let owned = Playlist {
+            owner_id: Some("user-1".to_owned()),
+            ..playlist
+        };
+        let json = serde_json::to_string(&owned).unwrap();
+        assert_eq!(serde_json::from_str::<Playlist>(&json).unwrap(), owned);
+    }
+
+    #[test]
+    fn persisted_profiles_from_before_user_ids_still_load() {
+        let profile: UserProfile =
+            serde_json::from_str(r#"{ "display_name": "me", "artwork_url": null }"#).unwrap();
+
+        assert_eq!(profile.user_id, None);
+        assert_eq!(profile.display_name, "me");
     }
 }
