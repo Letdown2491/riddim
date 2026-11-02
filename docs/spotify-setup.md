@@ -9,8 +9,10 @@ Spotify app you already use).
 Riddim talks to Spotify through two separate connections:
 
 1. **Library and search** — the Spotify Web API, under *your* developer app.
-   Grants reading your library and playlists and searching the catalog. This
-   is the browser approval you see at sign-in.
+   Grants reading your library and playlists, searching the catalog, and
+   editing: creating playlists, adding, removing, and reordering their
+   tracks, renaming them, and following or unfollowing them. This is the
+   browser approval you see at sign-in.
 2. **Playback** — [Soloist](https://developer.spotify.com/documentation/soloist),
    Spotify's official headless player. Riddim starts the Soloist daemon and
    drives it over a local WebSocket on `127.0.0.1`; the daemon owns the
@@ -94,6 +96,13 @@ session has no default, set one, then sign in again.
 **Spotify shows "REDIRECT URI mismatch" or "INVALID_CLIENT".** The library
 approval only works if `http://127.0.0.1:8888/callback` is listed in your
 developer app's redirect URIs, exactly, including the trailing `/callback`.
+
+**A playlist edit says Spotify needs a one-time re-approval.** Playlist
+writing arrived in a Riddim update, and Spotify grants new permissions only
+at approval time: a token from an older sign-in keeps its read-only scope
+until you approve again. Sign out in Riddim's Settings and sign back in —
+the browser approval now includes the playlist permissions, and edits work
+afterwards. Your app setup, data, and pairing are untouched.
 
 **"Could not listen for the … callback" at startup.** Port 8888 must be
 free. A stuck previous instance usually holds it: `ss -tlnp | grep 8888`

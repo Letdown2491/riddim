@@ -360,6 +360,43 @@ pub enum BackendCommand {
         playlist: Playlist,
         pinned: bool,
     },
+    /// Playlist writes (see `Worker::write`): the reply carries the Web
+    /// API's answer, and a failure also goes out as `BackendEvent::Error`
+    /// for the status line.
+    CreatePlaylist {
+        name: String,
+        description: Option<String>,
+        respond: Reply<Playlist>,
+    },
+    AddToPlaylist {
+        source_id: String,
+        /// Full `spotify:track:` URIs — the write endpoints want URIs, and
+        /// the model already carries them.
+        uris: Vec<String>,
+        respond: Reply<()>,
+    },
+    RemoveFromPlaylist {
+        source_id: String,
+        uri: String,
+        respond: Reply<()>,
+    },
+    ReorderPlaylistTrack {
+        source_id: String,
+        range_start: usize,
+        insert_before: usize,
+        respond: Reply<()>,
+    },
+    UpdatePlaylistDetails {
+        source_id: String,
+        name: String,
+        description: Option<String>,
+        respond: Reply<()>,
+    },
+    SetPlaylistFollowed {
+        source_id: String,
+        followed: bool,
+        respond: Reply<()>,
+    },
     Resume,
     Pause,
     Next,
@@ -975,6 +1012,11 @@ struct Worker {
     radio: Radio,
     autoplay: Autoplay,
     session: SessionTasks,
+    /// The in-flight playlist write, if any. Writes run serialized (the
+    /// next starts only after the previous settles) because the Web API
+    /// rejects requests built on stale snapshots: two edits racing one
+    /// playlist would fail each other.
+    write_slot: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Worker {
@@ -998,6 +1040,7 @@ impl Worker {
             radio: Radio::default(),
             autoplay: Autoplay::default(),
             session: SessionTasks::default(),
+            write_slot: None,
         }
     }
 
@@ -1184,6 +1227,86 @@ impl Worker {
             } => self.restore_playback(position_ms, playing).await,
             BackendCommand::SetPlaylistPinned { playlist, pinned } => {
                 self.set_playlist_pinned(playlist, pinned).await
+            }
+            BackendCommand::CreatePlaylist {
+                name,
+                description,
+                respond,
+            } => {
+                self.write(respond, move |spotify| {
+                    Box::pin(
+                        async move { spotify.create_playlist(&name, description.as_deref()).await },
+                    )
+                })
+                .await;
+                Ok(())
+            }
+            BackendCommand::AddToPlaylist {
+                source_id,
+                uris,
+                respond,
+            } => {
+                self.write(respond, move |spotify| {
+                    Box::pin(async move { spotify.playlist_add_tracks(&source_id, &uris).await })
+                })
+                .await;
+                Ok(())
+            }
+            BackendCommand::RemoveFromPlaylist {
+                source_id,
+                uri,
+                respond,
+            } => {
+                self.write(respond, move |spotify| {
+                    Box::pin(async move { spotify.playlist_remove_track(&source_id, &uri).await })
+                })
+                .await;
+                Ok(())
+            }
+            BackendCommand::ReorderPlaylistTrack {
+                source_id,
+                range_start,
+                insert_before,
+                respond,
+            } => {
+                self.write(respond, move |spotify| {
+                    Box::pin(async move {
+                        spotify
+                            .playlist_reorder_track(&source_id, range_start, insert_before)
+                            .await
+                    })
+                })
+                .await;
+                Ok(())
+            }
+            BackendCommand::UpdatePlaylistDetails {
+                source_id,
+                name,
+                description,
+                respond,
+            } => {
+                self.write(respond, move |spotify| {
+                    Box::pin(async move {
+                        spotify
+                            .rename_playlist(&source_id, &name, description.as_deref())
+                            .await
+                    })
+                })
+                .await;
+                Ok(())
+            }
+            BackendCommand::SetPlaylistFollowed {
+                source_id,
+                followed,
+                respond,
+            } => {
+                self.write(respond, move |spotify| {
+                    Box::pin(
+                        async move { spotify.set_playlist_followed(&source_id, followed).await },
+                    )
+                })
+                .await;
+                Ok(())
             }
             BackendCommand::Resume => self.resume(),
             BackendCommand::Pause => self.pause(),
@@ -1555,6 +1678,36 @@ impl Worker {
         self.store.set_playlist_pinned(playlist, pinned).await?;
         send_local_state(&self.store, &self.events, &mut self.pinned_playlists).await;
         Ok(())
+    }
+
+    /// Runs one playlist write, serialized behind the previous one. Unlike
+    /// catalog fetches a queued write is never aborted — aborting could
+    /// leave Spotify edited without riddim knowing — and a failure
+    /// reaches both the reply (for the page's own handling) and the
+    /// workspace status line (via `BackendEvent::Error`), so a dropped
+    /// write is never silent.
+    async fn write<T, F>(&mut self, respond: Reply<T>, make: F)
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                Spotify,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send>>
+            + Send
+            + 'static,
+    {
+        if let Some(previous) = self.write_slot.take() {
+            let _ = previous.await;
+        }
+        let events = self.events.clone();
+        let spotify = self.spotify.clone();
+        self.write_slot = Some(tokio::spawn(async move {
+            let result = make(spotify).await;
+            if let Err(ref error) = result {
+                let _ = events.send(BackendEvent::Error(format!("{error:#}")));
+            }
+            let _ = respond.send(result);
+        }));
     }
 
     fn resume(&mut self) -> Result<()> {
