@@ -5,9 +5,6 @@ use gpui_kit::{
     AnyWindowHandle, HeadlessAppContext, InputEvent as _, KeyUpEvent, Keystroke, WindowHandle,
 };
 
-#[allow(dead_code)]
-pub(crate) mod rendering;
-
 /// The primary modifier on the running platform, for keystrokes the app binds
 /// per platform: Cmd on macOS, Ctrl everywhere else.
 pub(super) fn primary_modifier() -> &'static str {

@@ -6443,7 +6443,6 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre-reqwest",
- "image",
  "keyring",
  "log",
  "oauth2",

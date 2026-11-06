@@ -24,7 +24,6 @@ podman run --rm \
   -v riddim-cargo-home:/root/.cargo \
   -v riddim-rustup-home:/root/.rustup \
   --env SPOTIFY_CLIENT_ID \
-  --env RIDDIM_UI_BASELINE \
   --env RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN/riddim-libs' \
   "$IMAGE" \
   bash -c '
