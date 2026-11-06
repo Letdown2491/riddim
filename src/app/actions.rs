@@ -53,6 +53,18 @@ impl Workspace {
         if self.player_bar.update(cx, |bar, cx| bar.cancel_scrub(cx)) {
             return;
         }
+        // A row menu rides above the drawer it belongs to, so Escape takes it
+        // down first and a second press closes the drawer itself.
+        if self
+            .queue_drawer
+            .update(cx, |drawer, cx| drawer.close_menu(cx))
+        {
+            return;
+        }
+        if self.player_bar.read(cx).queue_open() {
+            self.close_queue(cx);
+            return;
+        }
         if self.session.read(cx).app_change_confirmation_open() {
             self.cancel_spotify_app_change(cx);
         }
@@ -173,7 +185,10 @@ impl Workspace {
     }
 
     /// Hides the queue panel, which the player bar's toggle also reflects.
+    /// Any row menu open in it is stale once the drawer is gone.
     pub(super) fn close_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue_drawer
+            .update(cx, |drawer, cx| drawer.close_menu(cx));
         self.player_bar
             .update(cx, |bar, cx| bar.set_queue_open(false, cx));
         cx.notify();
@@ -280,6 +295,7 @@ impl Workspace {
             page::PageEvent::OpenAlbum(album) => self.open_album(album.clone(), origin, cx),
             page::PageEvent::OpenShow(show) => self.open_show(show.clone(), origin, cx),
             page::PageEvent::StartRadio(track) => self.start_track_radio(track.clone(), cx),
+            page::PageEvent::Queued => self.action_notice = Some("Added to queue".into()),
             page::PageEvent::AddToPlaylist(track) => {
                 self.close_account_menu(cx);
                 self.close_queue(cx);

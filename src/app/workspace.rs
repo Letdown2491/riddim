@@ -189,6 +189,10 @@ impl Workspace {
             |this, bar, _: &player_bar::ToggleQueue, cx| {
                 if bar.read(cx).queue_open() {
                     this.close_account_menu(cx);
+                } else {
+                    // A menu open in the drawer is stale once it slides away.
+                    this.queue_drawer
+                        .update(cx, |drawer, cx| drawer.close_menu(cx));
                 }
                 cx.notify();
             },

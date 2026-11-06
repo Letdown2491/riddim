@@ -208,8 +208,14 @@ impl TrackList {
                     components::text_menu_item(palette, next_id, "Play next").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.menu_open = None;
-                            this.player
+                            let delivered = this
+                                .player
                                 .update(cx, |player, cx| player.play_next(next_track.clone(), cx));
+                            // Only confirm what the backend took; a dead
+                            // worker reports its own failure instead.
+                            if delivered {
+                                cx.emit(PageEvent::Queued);
+                            }
                             cx.notify();
                         },
                     ))
@@ -218,19 +224,25 @@ impl TrackList {
                 }
                 .test_support(),
             )
-            .child(if has_playback_context {
-                components::text_menu_item(palette, queue_id, "Add to queue").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.menu_open = None;
-                        this.player.update(cx, |player, cx| {
-                            player.append_to_queue(queue_track.clone(), cx)
-                        });
-                        cx.notify();
-                    },
-                ))
-            } else {
-                components::disabled_text_menu_item(palette, queue_id, "Add to queue")
-            })
+            .child(
+                if has_playback_context {
+                    components::text_menu_item(palette, queue_id, "Add to queue").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.menu_open = None;
+                            let delivered = this.player.update(cx, |player, cx| {
+                                player.append_to_queue(queue_track.clone(), cx)
+                            });
+                            if delivered {
+                                cx.emit(PageEvent::Queued);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                } else {
+                    components::disabled_text_menu_item(palette, queue_id, "Add to queue")
+                }
+                .test_support(),
+            )
             .child(
                 if track.spotify_uri.is_some() {
                     components::text_menu_item(

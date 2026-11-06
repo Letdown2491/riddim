@@ -14,6 +14,9 @@ pub(super) enum PageEvent {
     OpenAlbum(model::AlbumRef),
     OpenShow(model::Show),
     StartRadio(model::Track),
+    /// A track joined the queue from a row menu. The workspace confirms it
+    /// with the notice bar; the write itself already went to the player.
+    Queued,
     /// Opens the add-to-playlist picker over the whole workspace; the
     /// choice of destination happens there, not in the page.
     AddToPlaylist(model::Track),
