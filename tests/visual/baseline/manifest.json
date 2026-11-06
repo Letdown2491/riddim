@@ -3,7 +3,7 @@
     "riddim": "0.1.1",
     "gpui-kit": "0.7.0",
     "gpui-pre": "0.3.7",
-    "revision": "508a4e4bef74a0154fb22d260fa7adeaebbd52f6",
+    "revision": "a2898e040b6f269c013e8a157f9f165cb88ef660",
     "lockfile_sha256": "654d824f937018a69a05b2cf1e63a30cf96b61d42e71fe6b6bbc516b736c0a60"
   },
   "platform": {
@@ -37,7 +37,7 @@
   },
   "reduced_motion": true,
   "window_active": true,
-  "capture_run": "recorded locally in the riddim-dev container (no hosted capture) after redrawing all icons and the mark as original artwork; re-recorded at 0.1.1 with every frame byte-identical (the settings version row falls outside all captured frames)",
+  "capture_run": "recorded locally in the riddim-dev container (no hosted capture) after redrawing all icons and the mark as original artwork; re-recorded at 0.1.1 with every frame byte-identical (the settings version row falls outside all captured frames); re-recorded for the playlist-editing picker — the sidebar's Pinned Playlists section gained a persistent \"New playlist\" row (shifting every whole-window workspace scene) and a new playlist-picker scene covers the modal",
   "matching_run": "same capture, repeatable render verified twice per scene",
   "rust": "1.97.1",
   "keyboard_focus_details": {

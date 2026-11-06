@@ -1,5 +1,6 @@
 use super::{
-    BackendProbe, initialize, press_key, primary_modifier, settle, tab_to, track, workspace,
+    BackendProbe, initialize, playlist, press_key, primary_modifier, settle, tab_to, track,
+    workspace,
 };
 use crate::app::{
     COLLAPSED_SIDEBAR_WIDTH, EXPANDED_SIDEBAR_WIDTH, Route, Workspace, appearance, assets,
@@ -146,6 +147,24 @@ impl Fixture {
         self.update(|_, cx| {
             services::AppServices::player(cx).update(cx, |player, cx| {
                 player.handle_backend_event(event, cx);
+            });
+        });
+    }
+
+    /// Re-serves the catalog with the standard liked tracks plus `playlists`,
+    /// the way a fresh `LibraryLoaded` does once the backend has them.
+    fn seed_playlists(&mut self, playlists: &[model::Playlist]) {
+        self.update(|_, cx| {
+            services::AppServices::library(cx).update(cx, |library, cx| {
+                library.handle_backend_event(
+                    BackendEvent::LibraryLoaded {
+                        generation: 0,
+                        liked_tracks: vec![track(0), track(1), track(1), track(2)],
+                        playlists: playlists.to_vec(),
+                    },
+                    0,
+                    cx,
+                );
             });
         });
     }
@@ -1084,4 +1103,111 @@ fn escape_cancels_the_sign_in_app_change_wherever_keyboard_focus_is() {
         );
         fixture.no_commands();
     }
+}
+
+#[test]
+fn picking_a_playlist_from_the_picker_sends_the_track_to_it() {
+    let mut fixture = Fixture::new(false);
+    fixture.seed_playlists(&[playlist(0, "Road trip"), playlist(1, "Deep focus")]);
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 0usize), cx);
+        window.click(("track-actions", 0usize), cx);
+    });
+    fixture.update(|window, cx| window.click(("track-menu-add-playlist", 0usize), cx));
+    fixture.update(|window, _| assert!(window.try_find("picker-search-field").is_some()));
+    // The search field opens focused, so typing filters the rows at once.
+    fixture.update(|window, cx| {
+        window.input("deep", cx);
+        assert!(window.try_find(("picker-playlist", 0usize)).is_some());
+        assert!(window.try_find(("picker-playlist", 1usize)).is_none());
+    });
+    fixture.update(|window, cx| window.click(("picker-playlist", 0usize), cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("add-to-playlist command")
+    {
+        BackendCommand::AddToPlaylist {
+            source_id, uris, ..
+        } => {
+            assert_eq!(source_id, "list-1");
+            assert_eq!(uris, vec!["spotify:track:track-0"]);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+    fixture.update(|window, _| assert!(window.try_find("picker-search-field").is_none()));
+}
+
+#[test]
+fn creating_a_playlist_from_the_picker_sends_its_name_and_closes() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 0usize), cx);
+        window.click(("track-actions", 0usize), cx);
+    });
+    fixture.update(|window, cx| window.click(("track-menu-add-playlist", 0usize), cx));
+    fixture.update(|window, cx| {
+        window.click("picker-create-row", cx);
+    });
+    fixture.update(|window, cx| {
+        assert_eq!(window.find("picker-name-input").focused(), Some(true));
+        window.input("Evening", cx);
+        window.press("space", cx);
+        window.input("drive", cx);
+    });
+    fixture.update(|window, cx| window.press("enter", cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("create-playlist command")
+    {
+        BackendCommand::CreatePlaylist { name, .. } => assert_eq!(name, "Evening drive"),
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+    fixture.update(|window, _| assert!(window.try_find("picker-name-field").is_none()));
+}
+
+#[test]
+fn sidebar_new_playlist_opens_the_create_form_and_names_it() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| {
+        window.click("new-playlist", cx);
+        assert!(window.try_find("picker-list").is_none());
+    });
+    fixture.update(|window, cx| {
+        assert_eq!(window.find("picker-name-input").focused(), Some(true));
+        window.input("Evening", cx);
+        window.press("space", cx);
+        window.input("drive", cx);
+    });
+    fixture.update(|window, cx| window.press("enter", cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("create-playlist command")
+    {
+        BackendCommand::CreatePlaylist { name, .. } => assert_eq!(name, "Evening drive"),
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+}
+
+#[test]
+fn escape_dismisses_the_playlist_picker_without_sending_anything() {
+    let mut fixture = Fixture::new(false);
+    fixture.seed_playlists(&[playlist(0, "Road trip")]);
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 0usize), cx);
+        window.click(("track-actions", 0usize), cx);
+    });
+    fixture.update(|window, cx| window.click(("track-menu-add-playlist", 0usize), cx));
+    fixture.update(|window, _| assert!(window.try_find("picker-search-field").is_some()));
+    fixture.press("escape");
+    fixture.update(|window, _| assert!(window.try_find("picker-search-field").is_none()));
+    fixture.no_commands();
 }

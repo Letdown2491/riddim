@@ -382,6 +382,7 @@ mod library_pages;
 mod media_controls;
 mod onboarding;
 mod page;
+mod picker;
 mod playback_clock;
 mod player;
 mod player_bar;

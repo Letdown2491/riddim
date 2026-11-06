@@ -26,6 +26,7 @@ pub(super) struct Workspace {
     pub(super) show: Entity<catalog::ShowPage>,
     pub(super) settings: Entity<settings::Settings>,
     pub(super) sidebar: Entity<sidebar::Sidebar>,
+    pub(super) picker: Entity<picker::PlaylistPicker>,
     pub(super) toolbar: Entity<chrome::Toolbar>,
     pub(super) player_bar: Entity<player_bar::PlayerBar>,
     pub(super) queue_drawer: Entity<player_bar::QueueDrawer>,
@@ -88,15 +89,15 @@ impl Workspace {
         let album = cx.new(|cx| catalog::AlbumPage::new(backend.clone(), cx));
         let show = cx.new(|cx| catalog::ShowPage::new(backend.clone(), cx));
         subscriptions.extend([
-            cx.subscribe(&liked_songs, Workspace::handle_page_event),
-            cx.subscribe(&recent, Workspace::handle_page_event),
-            cx.subscribe(&playlists, Workspace::handle_page_event),
-            cx.subscribe(&shows, Workspace::handle_page_event),
-            cx.subscribe(&search, Workspace::handle_page_event),
-            cx.subscribe(&playlist, Workspace::handle_page_event),
-            cx.subscribe(&artist, Workspace::handle_page_event),
-            cx.subscribe(&album, Workspace::handle_page_event),
-            cx.subscribe(&show, Workspace::handle_page_event),
+            cx.subscribe_in(&liked_songs, window, Workspace::handle_page_event),
+            cx.subscribe_in(&recent, window, Workspace::handle_page_event),
+            cx.subscribe_in(&playlists, window, Workspace::handle_page_event),
+            cx.subscribe_in(&shows, window, Workspace::handle_page_event),
+            cx.subscribe_in(&search, window, Workspace::handle_page_event),
+            cx.subscribe_in(&playlist, window, Workspace::handle_page_event),
+            cx.subscribe_in(&artist, window, Workspace::handle_page_event),
+            cx.subscribe_in(&album, window, Workspace::handle_page_event),
+            cx.subscribe_in(&show, window, Workspace::handle_page_event),
         ]);
         let settings = cx.new(|cx| settings::Settings::new(window, cx));
         subscriptions.push(cx.subscribe_in(
@@ -121,22 +122,45 @@ impl Workspace {
             },
         ));
         let sidebar = cx.new(|cx| sidebar::Sidebar::new(preferences.sidebar_collapsed, cx));
-        subscriptions.push(
-            cx.subscribe(
-                &sidebar,
-                |this, _, event: &sidebar::SidebarEvent, cx| match event {
-                    sidebar::SidebarEvent::Navigate(route) => this.navigate(*route, cx),
-                    sidebar::SidebarEvent::OpenPlaylist { playlist, origin } => {
-                        this.load_playlist(playlist.clone(), cx);
-                        this.open_playlist(*origin, cx);
-                    }
-                    sidebar::SidebarEvent::Failed(error) => {
-                        this.last_error = Some(error.clone());
-                        cx.notify();
-                    }
-                },
-            ),
-        );
+        subscriptions.push(cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &sidebar::SidebarEvent, window, cx| match event {
+                sidebar::SidebarEvent::Navigate(route) => this.navigate(*route, cx),
+                sidebar::SidebarEvent::OpenPlaylist { playlist, origin } => {
+                    this.load_playlist(playlist.clone(), cx);
+                    this.open_playlist(*origin, cx);
+                }
+                sidebar::SidebarEvent::NewPlaylist => {
+                    this.open_picker_create(window, cx);
+                }
+                sidebar::SidebarEvent::Failed(error) => {
+                    this.last_error = Some(error.clone());
+                    cx.notify();
+                }
+            },
+        ));
+        let picker = cx.new(|cx| picker::PlaylistPicker::new(window, cx));
+        subscriptions.push(cx.subscribe_in(
+            &picker,
+            window,
+            |this, _, event: &picker::PickerEvent, window, cx| match event {
+                picker::PickerEvent::Notice(notice) => {
+                    this.action_notice = Some(notice.clone());
+                    // The modal is gone; hand the keyboard back to playback.
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                picker::PickerEvent::Failed(error) => {
+                    this.last_error = Some(error.clone());
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+                picker::PickerEvent::Closed => {
+                    window.focus(&this.focus_handle, cx);
+                }
+            },
+        ));
         let toolbar = cx.new(|cx| chrome::Toolbar::new(window, cx));
         subscriptions.push(cx.subscribe(
             &toolbar,
@@ -159,7 +183,7 @@ impl Workspace {
             },
         ));
         let player_bar = cx.new(|cx| player_bar::PlayerBar::new(cx));
-        subscriptions.push(cx.subscribe(&player_bar, Workspace::handle_page_event));
+        subscriptions.push(cx.subscribe_in(&player_bar, window, Workspace::handle_page_event));
         subscriptions.push(cx.subscribe(
             &player_bar,
             |this, bar, _: &player_bar::ToggleQueue, cx| {
@@ -196,6 +220,7 @@ impl Workspace {
             show,
             settings,
             sidebar,
+            picker,
             toolbar,
             player_bar,
             queue_drawer,
@@ -420,6 +445,9 @@ impl Render for Workspace {
             .when_some(action_notice, |root, notice| root.child(notice))
             .when(app_change_open, |root| {
                 root.child(deferred(self.app_change_confirmation(palette, cx)))
+            })
+            .when(self.picker.read(cx).is_open(), |root| {
+                root.child(deferred(self.picker.clone().into_any_element()))
             })
             .into_any_element()
     }

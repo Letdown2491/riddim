@@ -19,6 +19,7 @@ enum Scene {
     QueueFocus {
         open: bool,
     },
+    Picker,
 }
 
 fn scenes() -> Vec<(&'static str, Scene)> {
@@ -78,6 +79,7 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         ),
         ("queue-focus", Scene::QueueFocus { open: false }),
         ("queue-open-focus", Scene::QueueFocus { open: true }),
+        ("playlist-picker", Scene::Picker),
     ]
 }
 
@@ -140,6 +142,25 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
                         .update(cx, |bar, cx| bar.set_queue_open(open, cx));
                     cx.notify();
                 }
+                Scene::Picker => {
+                    // A library with playlists, so the picker lists rows to
+                    // pick from instead of its empty state.
+                    services::AppServices::library(cx).update(cx, |library, cx| {
+                        library.handle_backend_event(
+                            BackendEvent::LibraryLoaded {
+                                generation: 0,
+                                liked_tracks: vec![track(0), track(1), track(1), track(2)],
+                                playlists: vec![
+                                    playlist(0, "Road trip"),
+                                    playlist(1, "Deep focus"),
+                                    playlist(2, "Evening drive"),
+                                ],
+                            },
+                            0,
+                            cx,
+                        );
+                    });
+                }
                 _ => {}
             });
         });
@@ -166,6 +187,20 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
             for character in "0123456789abcdef0123456789abcdef".chars() {
                 press_key(&mut cx, handle.into(), &character.to_string());
             }
+        }
+        Scene::Picker => {
+            use gpui_kit::test::TestWindowExt as _;
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.hover(("spotify-track", 1usize), cx);
+                window.click(("track-actions", 1usize), cx);
+            })
+            .expect("open the track menu");
+            settle(&mut cx, handle.into());
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.click(("track-menu-add-playlist", 1usize), cx);
+            })
+            .expect("open the playlist picker");
+            settle(&mut cx, handle.into());
         }
         _ => {}
     }

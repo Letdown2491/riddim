@@ -146,6 +146,7 @@ impl TrackList {
         let has_playback_context = self.player.read(cx).now_playing().is_some();
         let next_track = track.clone();
         let queue_track = track.clone();
+        let add_playlist_track = track.clone();
         let radio_track = track.clone();
         let artist = track
             .artists
@@ -215,6 +216,26 @@ impl TrackList {
             } else {
                 components::disabled_text_menu_item(palette, queue_id, "Add to queue")
             })
+            .child(
+                if track.spotify_uri.is_some() {
+                    components::text_menu_item(
+                        palette,
+                        ("track-menu-add-playlist", index),
+                        "Add to playlist…",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu_open = None;
+                        cx.emit(PageEvent::AddToPlaylist(add_playlist_track.clone()));
+                    }))
+                } else {
+                    components::disabled_text_menu_item(
+                        palette,
+                        ("track-menu-add-playlist", index),
+                        "Add to playlist…",
+                    )
+                }
+                .test_support(),
+            )
             .child(
                 components::text_menu_item(
                     palette,

@@ -1,0 +1,512 @@
+use super::*;
+use gpui_kit::TestSupportExt as _;
+
+/// What the picker tells the workspace after it closes: the completion
+/// notice for the banner, failures for the standing error line, and a bare
+/// dismissal so keyboard focus can leave with it.
+pub(super) enum PickerEvent {
+    /// An add or create finished; the message goes to the notice bar.
+    Notice(SharedString),
+    /// A create or add was rejected. The picker is already closed — the
+    /// error line carries the failure, the way track radio's does.
+    Failed(SharedString),
+    /// The picker went away without a result to report.
+    Closed,
+}
+
+/// The modal over the workspace that files a track into one of the
+/// listener's playlists, or creates a playlist — opened from a track's
+/// action menu, or from the sidebar's "New playlist" row.
+///
+/// Submitting closes the picker immediately and lets the write finish in
+/// the background; the notice or the error line reports the outcome. A
+/// picker that stayed open until the Web API answered would hold keyboard
+/// focus hostage to the slowest request.
+pub(super) struct PlaylistPicker {
+    backend: BackendHandle,
+    library: Entity<library::Library>,
+    /// The track a pick will add. `None` when opened to create only.
+    track: Option<model::Track>,
+    /// The create form, in place of the list. Reached from the picker
+    /// list's "Create new playlist" row, or directly from the sidebar.
+    creating: bool,
+    search_input: Entity<InputState>,
+    name_input: Entity<InputState>,
+    open: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PickerEvent> for PlaylistPicker {}
+
+impl PlaylistPicker {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find a playlist"));
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Playlist name"));
+        // The search query lives in the input state; a change only means the
+        // filtered rows must redraw.
+        let search_subscription = cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                cx.notify()
+            }
+        });
+        let name_subscription = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.create(cx)
+            }
+        });
+        Self {
+            backend: services::AppServices::backend(cx),
+            library: services::AppServices::library(cx),
+            track: None,
+            creating: false,
+            search_input,
+            name_input,
+            open: false,
+            _subscriptions: vec![search_subscription, name_subscription],
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Opens over a track menu's "Add to playlist…".
+    pub(super) fn open_for_track(
+        &mut self,
+        track: model::Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.track = Some(track);
+        self.creating = false;
+        self.open = true;
+        self.clear_inputs(window, cx);
+        window.focus(&self.search_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Opens from the sidebar's "New playlist" row, straight to the form.
+    pub(super) fn open_for_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.track = None;
+        self.creating = true;
+        self.open = true;
+        self.clear_inputs(window, cx);
+        window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.open = false;
+            cx.notify();
+        }
+    }
+
+    fn clear_inputs(&mut self, window: &mut Window, cx: &mut App) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Files the pending track into `playlist`.
+    fn add_to(&mut self, playlist: model::Playlist, cx: &mut Context<Self>) {
+        let Some(uri) = self.track.clone().and_then(|track| track.spotify_uri) else {
+            return;
+        };
+        let (respond, reply) = tokio::sync::oneshot::channel();
+        if !self.backend.send(BackendCommand::AddToPlaylist {
+            source_id: playlist.source_id.clone(),
+            uris: vec![uri],
+            respond,
+        }) {
+            cx.emit(PickerEvent::Failed(SharedString::new_static(
+                BACKEND_UNAVAILABLE,
+            )));
+            return;
+        }
+        let name = playlist.name.clone();
+        self.close(cx);
+        cx.emit(PickerEvent::Closed);
+        cx.spawn(async move |this, cx| {
+            let outcome = match reply.await {
+                Ok(Ok(())) => PickerEvent::Notice(format!("Added to {name}").into()),
+                Ok(Err(error)) => PickerEvent::Failed(format!("{error:#}").into()),
+                Err(_) => PickerEvent::Failed(SharedString::new_static(BACKEND_UNAVAILABLE)),
+            };
+            let _ = this.update(cx, |picker, cx| {
+                if matches!(outcome, PickerEvent::Notice(_)) {
+                    // The playlist's track count changed on Spotify's side;
+                    // a refresh shows it without waiting for the next sweep.
+                    picker.library.update(cx, |library, cx| {
+                        library.invalidate();
+                        library.revalidate(cx);
+                    });
+                }
+                cx.emit(outcome);
+            });
+        })
+        .detach();
+    }
+
+    /// Creates a playlist from the form, adding the pending track to it when
+    /// the picker was opened from a track menu.
+    fn create(&mut self, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let (respond, reply) = tokio::sync::oneshot::channel();
+        if !self.backend.send(BackendCommand::CreatePlaylist {
+            name: name.clone(),
+            description: None,
+            respond,
+        }) {
+            cx.emit(PickerEvent::Failed(SharedString::new_static(
+                BACKEND_UNAVAILABLE,
+            )));
+            return;
+        }
+        let track = self.track.clone();
+        self.close(cx);
+        cx.emit(PickerEvent::Closed);
+        cx.spawn(async move |this, cx| {
+            let created = match reply.await {
+                Ok(Ok(playlist)) => Ok(playlist),
+                Ok(Err(error)) => Err(format!("{error:#}").into()),
+                Err(_) => Err(SharedString::new_static(BACKEND_UNAVAILABLE)),
+            };
+            let _ = this.update(cx, |picker, cx| match created {
+                Ok(playlist) => picker.finish_create(playlist, track, cx),
+                Err(error) => cx.emit(PickerEvent::Failed(error)),
+            });
+        })
+        .detach();
+    }
+
+    /// The playlist exists; the only remaining work is the pending track,
+    /// which reports like any other add.
+    fn finish_create(
+        &mut self,
+        playlist: model::Playlist,
+        track: Option<model::Track>,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.update(cx, |library, cx| {
+            library.invalidate();
+            library.revalidate(cx);
+        });
+        let Some(uri) = track.and_then(|track| track.spotify_uri) else {
+            cx.emit(PickerEvent::Notice(
+                format!("Created {}", playlist.name).into(),
+            ));
+            return;
+        };
+        let (respond, reply) = tokio::sync::oneshot::channel();
+        if !self.backend.send(BackendCommand::AddToPlaylist {
+            source_id: playlist.source_id.clone(),
+            uris: vec![uri],
+            respond,
+        }) {
+            cx.emit(PickerEvent::Failed(SharedString::new_static(
+                BACKEND_UNAVAILABLE,
+            )));
+            return;
+        }
+        let name = playlist.name.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = match reply.await {
+                Ok(Ok(())) => PickerEvent::Notice(format!("Added to {name}").into()),
+                Ok(Err(error)) => PickerEvent::Failed(format!("{error:#}").into()),
+                Err(_) => PickerEvent::Failed(SharedString::new_static(BACKEND_UNAVAILABLE)),
+            };
+            let _ = this.update(cx, |_, cx| cx.emit(outcome));
+        })
+        .detach();
+    }
+
+    fn list_row(
+        &self,
+        index: usize,
+        playlist: model::Playlist,
+        palette: RiddimPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let detail = format!("{} tracks", playlist.track_count);
+        components::flush_button(palette, ("picker-playlist", index))
+            .test_support()
+            .w_full()
+            .h_10()
+            .rounded_lg()
+            .justify_start()
+            .gap_2p5()
+            .text_sm()
+            .text_color(rgb(palette.text))
+            .child(components::icon(
+                RiddimIcon::Playlist,
+                tokens::CONTROL_ICON,
+                palette.text_muted,
+            ))
+            .child(playlist.name.clone())
+            .child(
+                div()
+                    .flex_1()
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(palette.text_muted))
+                    .child(detail),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.add_to(playlist.clone(), cx);
+            }))
+            .into_any_element()
+    }
+
+    fn search_field(&self, palette: RiddimPalette, window: &Window, cx: &App) -> AnyElement {
+        components::text_field_frame(palette, &self.search_input, window, cx)
+            .id("picker-search-field")
+            .test_support()
+            .w_full()
+            .h_10()
+            .gap_2p5()
+            .text_sm()
+            .text_color(rgb(palette.text_muted))
+            .child(components::icon(
+                RiddimIcon::Search,
+                tokens::FIELD_ICON,
+                palette.text_muted,
+            ))
+            .child(
+                Input::new(&self.search_input)
+                    .id("picker-search-input")
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full(),
+            )
+            .into_any_element()
+    }
+
+    fn name_field(&self, palette: RiddimPalette, window: &Window, cx: &App) -> AnyElement {
+        components::text_field_frame(palette, &self.name_input, window, cx)
+            .id("picker-name-field")
+            .test_support()
+            .w_full()
+            .h_10()
+            .text_sm()
+            .child(
+                Input::new(&self.name_input)
+                    .id("picker-name-input")
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full(),
+            )
+            .into_any_element()
+    }
+
+    fn close_row(&self, palette: RiddimPalette, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .child(if self.creating {
+                        "New playlist"
+                    } else {
+                        "Add to playlist"
+                    }),
+            )
+            .child(
+                components::icon_button(palette, "picker-close", RiddimIcon::Close)
+                    .test_support()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close(cx);
+                        cx.emit(PickerEvent::Closed);
+                    })),
+            )
+    }
+
+    fn pick_surface(
+        &mut self,
+        palette: RiddimPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let library_empty = self.library.read(cx).playlists().is_empty();
+        let playlists: Vec<_> = self
+            .library
+            .read(cx)
+            .playlists()
+            .iter()
+            .filter(|playlist| playlist.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        let mut rows = Vec::new();
+        for (index, playlist) in playlists.into_iter().enumerate() {
+            rows.push(self.list_row(index, playlist, palette, cx));
+        }
+        let empty_line = if library_empty && query.is_empty() {
+            Some("No playlists yet — name one to get started")
+        } else if rows.is_empty() {
+            Some("No playlists match the search")
+        } else {
+            None
+        };
+        div()
+            .w(tokens::DIALOG_WIDTH)
+            .p_6()
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.surface))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .on_mouse_up_out(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close(cx);
+                    cx.emit(PickerEvent::Closed);
+                }),
+            )
+            .child(self.close_row(palette, cx))
+            .child(self.search_field(palette, window, cx))
+            .child(
+                div()
+                    .id("picker-list")
+                    .test_support()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        components::flush_button(palette, "picker-create-row")
+                            .test_support()
+                            .w_full()
+                            .h_10()
+                            .rounded_lg()
+                            .justify_start()
+                            .gap_2p5()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_primary))
+                            .child(components::icon(
+                                RiddimIcon::Plus,
+                                tokens::CONTROL_ICON,
+                                palette.text_primary,
+                            ))
+                            .child("Create new playlist")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.creating = true;
+                                window.focus(&this.name_input.read(cx).focus_handle(cx), cx);
+                                cx.notify();
+                            })),
+                    )
+                    .children(rows)
+                    .when_some(empty_line, |list, line| {
+                        list.child(
+                            div()
+                                .pt_1()
+                                .text_sm()
+                                .text_color(rgb(palette.text_muted))
+                                .child(line),
+                        )
+                    }),
+            )
+    }
+
+    fn create_surface(
+        &mut self,
+        palette: RiddimPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name_empty = self.name_input.read(cx).value().trim().is_empty();
+        div()
+            .w(tokens::DIALOG_WIDTH)
+            .p_6()
+            .rounded_2xl()
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.surface))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .on_mouse_up_out(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close(cx);
+                    cx.emit(PickerEvent::Closed);
+                }),
+            )
+            .child(self.close_row(palette, cx))
+            .child(self.name_field(palette, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        components::settings_button(palette, "picker-cancel", "Cancel")
+                            .test_support()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                // Back to the list when a track is waiting to
+                                // be filed; otherwise the dismissal stands.
+                                if this.track.is_some() {
+                                    this.creating = false;
+                                    window.focus(&this.search_input.read(cx).focus_handle(cx), cx);
+                                    cx.notify();
+                                } else {
+                                    this.close(cx);
+                                    cx.emit(PickerEvent::Closed);
+                                }
+                            })),
+                    )
+                    .child(
+                        components::filled_button(palette, "picker-create")
+                            .test_support()
+                            .h_10()
+                            .px_3p5()
+                            .rounded(tokens::CONTROL_RADIUS)
+                            .text_size(tokens::BODY_TEXT)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .when(name_empty, |button| button.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx)))
+                            .child("Create"),
+                    ),
+            )
+    }
+}
+
+impl Render for PlaylistPicker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = appearance::Appearance::palette(cx);
+        let surface = if self.creating {
+            self.create_surface(palette, window, cx)
+        } else {
+            self.pick_surface(palette, window, cx)
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(palette.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(surface)
+    }
+}

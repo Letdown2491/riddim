@@ -58,6 +58,18 @@ pub(super) fn track(index: usize) -> model::Track {
     }
 }
 
+pub(super) fn playlist(index: usize, name: &str) -> model::Playlist {
+    model::Playlist {
+        provider: model::Provider::Spotify,
+        source_id: format!("list-{index}"),
+        name: name.into(),
+        owner: "martin".into(),
+        owner_id: None,
+        track_count: 0,
+        artwork_url: None,
+    }
+}
+
 pub(super) fn ready(cx: &mut App) {
     services::AppServices::session(cx).update(cx, |session, cx| {
         session.handle_backend_event(
