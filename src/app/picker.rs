@@ -15,8 +15,9 @@ pub(super) enum PickerEvent {
 }
 
 /// The modal over the workspace that files a track into one of the
-/// listener's playlists, or creates a playlist — opened from a track's
-/// action menu, or from the sidebar's "New playlist" row.
+/// listener's playlists, creates a playlist, or edits a playlist's
+/// details — opened from a track's action menu, the sidebar's "New
+/// playlist" row, or an owned playlist page.
 ///
 /// Submitting closes the picker immediately and lets the write finish in
 /// the background; the notice or the error line reports the outcome. A
@@ -27,13 +28,23 @@ pub(super) struct PlaylistPicker {
     library: Entity<library::Library>,
     /// The track a pick will add. `None` when opened to create only.
     track: Option<model::Track>,
-    /// The create form, in place of the list. Reached from the picker
-    /// list's "Create new playlist" row, or directly from the sidebar.
-    creating: bool,
+    /// The surface on show: the list, the create form, or the details
+    /// editor for one owned playlist.
+    mode: PickerMode,
     search_input: Entity<InputState>,
     name_input: Entity<InputState>,
+    description_input: Entity<InputState>,
     open: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The picker's surfaces. `Details` carries the playlist being edited, so
+/// the form can prefill from the cached copy and the save can address it.
+#[derive(Clone)]
+enum PickerMode {
+    Pick,
+    Create,
+    Details(model::Playlist),
 }
 
 impl EventEmitter<PickerEvent> for PlaylistPicker {}
@@ -42,6 +53,8 @@ impl PlaylistPicker {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find a playlist"));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Playlist name"));
+        let description_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Description (optional)"));
         // The search query lives in the input state; a change only means the
         // filtered rows must redraw.
         let search_subscription = cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
@@ -51,16 +64,20 @@ impl PlaylistPicker {
         });
         let name_subscription = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = event {
-                this.create(cx)
+                match &this.mode {
+                    PickerMode::Details(_) => this.save_details(cx),
+                    _ => this.create(cx),
+                }
             }
         });
         Self {
             backend: services::AppServices::backend(cx),
             library: services::AppServices::library(cx),
             track: None,
-            creating: false,
+            mode: PickerMode::Pick,
             search_input,
             name_input,
+            description_input,
             open: false,
             _subscriptions: vec![search_subscription, name_subscription],
         }
@@ -78,7 +95,7 @@ impl PlaylistPicker {
         cx: &mut Context<Self>,
     ) {
         self.track = Some(track);
-        self.creating = false;
+        self.mode = PickerMode::Pick;
         self.open = true;
         self.clear_inputs(window, cx);
         window.focus(&self.search_input.read(cx).focus_handle(cx), cx);
@@ -88,11 +105,66 @@ impl PlaylistPicker {
     /// Opens from the sidebar's "New playlist" row, straight to the form.
     pub(super) fn open_for_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.track = None;
-        self.creating = true;
+        self.mode = PickerMode::Create;
         self.open = true;
         self.clear_inputs(window, cx);
         window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
         cx.notify();
+    }
+
+    /// Opens over an owned playlist's details. The cached copy prefills the
+    /// name at once; the description arrives with the full playlist the
+    /// backend is fetching, because the cheap library walk carries none and
+    /// saving without it would blank the description out.
+    pub(super) fn open_for_details(
+        &mut self,
+        playlist: model::Playlist,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.track = None;
+        self.mode = PickerMode::Details(playlist.clone());
+        self.open = true;
+        self.clear_inputs(window, cx);
+        self.name_input.update(cx, |input, cx| {
+            input.set_value(playlist.name.to_string(), window, cx)
+        });
+        window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+        let source_id = playlist.source_id.clone();
+        let (respond, reply) = tokio::sync::oneshot::channel();
+        if self
+            .backend
+            .send(BackendCommand::LoadPlaylistDetails { source_id, respond })
+        {
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(Ok(full)) = reply.await {
+                    let _ = this.update_in(cx, |picker, window, cx| {
+                        picker.details_arrived(full, window, cx)
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Fills the description from the fetched playlist, still open and
+    /// still editing the same one — a stale answer is dropped.
+    fn details_arrived(
+        &mut self,
+        full: model::Playlist,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PickerMode::Details(playlist) = &self.mode else {
+            return;
+        };
+        if self.open && playlist.source_id == full.source_id {
+            let description = full.description.clone().unwrap_or_default();
+            self.description_input
+                .update(cx, |input, cx| input.set_value(description, window, cx));
+            cx.notify();
+        }
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
@@ -107,6 +179,56 @@ impl PlaylistPicker {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.name_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.description_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Saves the details form back to the playlist. The description goes
+    /// as typed — empty means "clear it", not "leave it", because the
+    /// editor prefilled whatever was there.
+    fn save_details(&mut self, cx: &mut Context<Self>) {
+        let PickerMode::Details(playlist) = self.mode.clone() else {
+            return;
+        };
+        let name = self.name_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let mut description = self.description_input.read(cx).value().trim().to_owned();
+        description.truncate(300);
+        let (respond, reply) = tokio::sync::oneshot::channel();
+        if !self.backend.send(BackendCommand::UpdatePlaylistDetails {
+            source_id: playlist.source_id.clone(),
+            name: name.clone(),
+            description: (!description.is_empty()).then_some(description),
+            respond,
+        }) {
+            cx.emit(PickerEvent::Failed(SharedString::new_static(
+                BACKEND_UNAVAILABLE,
+            )));
+            return;
+        }
+        self.close(cx);
+        cx.emit(PickerEvent::Closed);
+        cx.spawn(async move |this, cx| {
+            let outcome = match reply.await {
+                Ok(Ok(())) => PickerEvent::Notice(format!("Updated {}", name).into()),
+                Ok(Err(error)) => PickerEvent::Failed(format!("{error:#}").into()),
+                Err(_) => PickerEvent::Failed(SharedString::new_static(BACKEND_UNAVAILABLE)),
+            };
+            let _ = this.update(cx, |picker, cx| {
+                if matches!(outcome, PickerEvent::Notice(_)) {
+                    // The sidebar and the picker list show the old name
+                    // until the catalog catches up.
+                    picker.library.update(cx, |library, cx| {
+                        library.invalidate();
+                        library.revalidate(cx);
+                    });
+                }
+                cx.emit(outcome);
+            });
+        })
+        .detach();
     }
 
     /// Files the pending track into `playlist`.
@@ -310,6 +432,11 @@ impl PlaylistPicker {
     }
 
     fn close_row(&self, palette: RiddimPalette, cx: &mut Context<Self>) -> Div {
+        let title = match &self.mode {
+            PickerMode::Pick => "Add to playlist",
+            PickerMode::Create => "New playlist",
+            PickerMode::Details(_) => "Edit details",
+        };
         div()
             .flex()
             .items_center()
@@ -319,11 +446,7 @@ impl PlaylistPicker {
                     .text_xl()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text_primary))
-                    .child(if self.creating {
-                        "New playlist"
-                    } else {
-                        "Add to playlist"
-                    }),
+                    .child(title),
             )
             .child(
                 components::icon_button(palette, "picker-close", RiddimIcon::Close)
@@ -409,7 +532,7 @@ impl PlaylistPicker {
                             ))
                             .child("Create new playlist")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.creating = true;
+                                this.mode = PickerMode::Create;
                                 window.focus(&this.name_input.read(cx).focus_handle(cx), cx);
                                 cx.notify();
                             })),
@@ -454,6 +577,9 @@ impl PlaylistPicker {
             )
             .child(self.close_row(palette, cx))
             .child(self.name_field(palette, window, cx))
+            .when(matches!(self.mode, PickerMode::Details(_)), |form| {
+                form.child(self.description_field(palette, window, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -465,8 +591,8 @@ impl PlaylistPicker {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 // Back to the list when a track is waiting to
                                 // be filed; otherwise the dismissal stands.
-                                if this.track.is_some() {
-                                    this.creating = false;
+                                if this.track.is_some() && matches!(this.mode, PickerMode::Create) {
+                                    this.mode = PickerMode::Pick;
                                     window.focus(&this.search_input.read(cx).focus_handle(cx), cx);
                                     cx.notify();
                                 } else {
@@ -484,20 +610,46 @@ impl PlaylistPicker {
                             .text_size(tokens::BODY_TEXT)
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .when(name_empty, |button| button.opacity(0.5))
-                            .on_click(cx.listener(|this, _, _, cx| this.create(cx)))
-                            .child("Create"),
+                            .on_click(cx.listener(|this, _, _, cx| match &this.mode {
+                                PickerMode::Details(_) => this.save_details(cx),
+                                _ => this.create(cx),
+                            }))
+                            .child(if matches!(self.mode, PickerMode::Details(_)) {
+                                "Save"
+                            } else {
+                                "Create"
+                            }),
                     ),
             )
+    }
+
+    fn description_field(&self, palette: RiddimPalette, window: &Window, cx: &App) -> AnyElement {
+        components::text_field_frame(palette, &self.description_input, window, cx)
+            .id("picker-description-field")
+            .test_support()
+            .w_full()
+            .h_10()
+            .text_sm()
+            .child(
+                Input::new(&self.description_input)
+                    .id("picker-description-input")
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full(),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for PlaylistPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = appearance::Appearance::palette(cx);
-        let surface = if self.creating {
-            self.create_surface(palette, window, cx)
-        } else {
-            self.pick_surface(palette, window, cx)
+        let surface = match &self.mode {
+            PickerMode::Pick => self.pick_surface(palette, window, cx),
+            PickerMode::Create | PickerMode::Details(_) => self.create_surface(palette, window, cx),
         };
         div()
             .absolute()

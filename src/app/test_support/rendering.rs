@@ -20,6 +20,10 @@ enum Scene {
         open: bool,
     },
     Picker,
+    /// An owned playlist's page, with the "Edit details" pill in its header.
+    OwnedPlaylist,
+    /// The details editor over that page.
+    PlaylistDetails,
 }
 
 fn scenes() -> Vec<(&'static str, Scene)> {
@@ -80,6 +84,8 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         ("queue-focus", Scene::QueueFocus { open: false }),
         ("queue-open-focus", Scene::QueueFocus { open: true }),
         ("playlist-picker", Scene::Picker),
+        ("owned-playlist", Scene::OwnedPlaylist),
+        ("playlist-details", Scene::PlaylistDetails),
     ]
 }
 
@@ -161,6 +167,23 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
                         );
                     });
                 }
+                Scene::OwnedPlaylist | Scene::PlaylistDetails => {
+                    // The signed-in user owns the playlist, so the page
+                    // renders its edit affordances; the tracks are planted
+                    // as the fetch's answer, which the isolated backend
+                    // never sends.
+                    sign_in_profile(cx);
+                    let mut owned = owned_playlist(0, "Road trip");
+                    owned.track_count = 4;
+                    workspace.load_playlist(owned, cx);
+                    workspace.open_playlist(Route::Playlists, cx);
+                    workspace.playlist.update(cx, |page, cx| {
+                        page.plant_tracks_for_test(
+                            vec![track(0), track(1), track(2), track(3)],
+                            cx,
+                        );
+                    });
+                }
                 _ => {}
             });
         });
@@ -200,6 +223,13 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
                 window.click(("track-menu-add-playlist", 1usize), cx);
             })
             .expect("open the playlist picker");
+            settle(&mut cx, handle.into());
+        }
+        Scene::PlaylistDetails => {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.click("playlist-edit-details", cx);
+            })
+            .expect("open the details editor");
             settle(&mut cx, handle.into());
         }
         _ => {}

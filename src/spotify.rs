@@ -643,6 +643,20 @@ impl Spotify {
         self.gated(self.artist_request(source_id)).await
     }
 
+    /// The playlist as its full payload describes it — name, description
+    /// and artwork — for the details editor, which must save the
+    /// description back unchanged if the listener only renamed.
+    pub async fn playlist_details(&self, source_id: &str) -> Result<Playlist> {
+        let playlist_id = PlaylistId::from_id(source_id)?;
+        self.gated(async {
+            match self.client.playlist(playlist_id, None, None).await {
+                Ok(full) => Ok(convert_full_playlist(full)),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
     /// Creates a playlist for the signed-in user. Private by default:
     /// riddim manages a personal library, and private is the safe default
     /// (Spotify's own client now does the same). Exposing one stays a
@@ -1232,6 +1246,9 @@ fn convert_playlist(playlist: SimplifiedPlaylist) -> Playlist {
         provider: Provider::Spotify,
         source_id: playlist.id.id().to_owned(),
         name: playlist.name.into(),
+        // The cheap walk's payload carries no description; the full
+        // playlist fetched for the details editor is the one that does.
+        description: None,
         owner: playlist
             .owner
             .display_name
@@ -1247,6 +1264,9 @@ fn convert_full_playlist(playlist: FullPlaylist) -> Playlist {
         provider: Provider::Spotify,
         source_id: playlist.id.id().to_owned(),
         name: playlist.name.into(),
+        description: playlist
+            .description
+            .filter(|description| !description.is_empty()),
         owner: playlist
             .owner
             .display_name

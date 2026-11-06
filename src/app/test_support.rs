@@ -63,11 +63,42 @@ pub(super) fn playlist(index: usize, name: &str) -> model::Playlist {
         provider: model::Provider::Spotify,
         source_id: format!("list-{index}"),
         name: name.into(),
+        description: None,
         owner: "martin".into(),
         owner_id: None,
         track_count: 0,
         artwork_url: None,
     }
+}
+
+/// The Spotify id the test session signs in with, matched against
+/// `Playlist::owner_id` to decide editability.
+pub(super) const TEST_USER_ID: &str = "user-me";
+
+/// A playlist the signed-in test user owns, so its page may edit it.
+pub(super) fn owned_playlist(index: usize, name: &str) -> model::Playlist {
+    model::Playlist {
+        owner_id: Some(TEST_USER_ID.to_owned()),
+        ..playlist(index, name)
+    }
+}
+
+/// Signs the session in as a profile whose Spotify id is [`TEST_USER_ID`],
+/// the way the real backend reports it after connecting.
+pub(super) fn sign_in_profile(cx: &mut App) {
+    services::AppServices::session(cx).update(cx, |session, cx| {
+        session.handle_backend_event(
+            BackendEvent::ProfileLoaded {
+                generation: 0,
+                profile: model::UserProfile {
+                    display_name: "martin".into(),
+                    user_id: Some(TEST_USER_ID.to_owned()),
+                    artwork_url: None,
+                },
+            },
+            cx,
+        );
+    });
 }
 
 pub(super) fn ready(cx: &mut App) {

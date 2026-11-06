@@ -1,6 +1,6 @@
 use super::{
-    BackendProbe, initialize, playlist, press_key, primary_modifier, settle, tab_to, track,
-    workspace,
+    BackendProbe, initialize, owned_playlist, playlist, press_key, primary_modifier, settle,
+    tab_to, track, workspace,
 };
 use crate::app::{
     COLLAPSED_SIDEBAR_WIDTH, EXPANDED_SIDEBAR_WIDTH, Route, Workspace, appearance, assets,
@@ -149,6 +149,41 @@ impl Fixture {
                 player.handle_backend_event(event, cx);
             });
         });
+    }
+
+    /// Signs the session in as the test user, so pages can tell which
+    /// playlists it owns.
+    fn sign_in_profile(&mut self) {
+        self.update(|_, cx| super::sign_in_profile(cx));
+    }
+
+    /// Opens `playlist`'s page with `tracks` as its contents, the way a
+    /// sidebar click then a fetch reply would. The page's fetch command is
+    /// consumed so tests assert only what they cause.
+    fn open_playlist_page(&mut self, playlist: model::Playlist, tracks: &[model::Track]) {
+        let source_id = playlist.source_id.clone();
+        let workspace = self.workspace.clone().expect("workspace fixture");
+        self.update(|_, cx| {
+            let workspace = workspace.upgrade().expect("workspace entity");
+            workspace.update(cx, |workspace, cx| {
+                workspace.load_playlist(playlist, cx);
+                workspace.open_playlist(Route::Playlists, cx);
+            });
+            // Planting cancels the page's pending fetch, so the reply's
+            // sender below can drop without reaching the page as an error.
+            workspace.update(cx, |workspace, cx| {
+                workspace.playlist.update(cx, |page, cx| {
+                    page.plant_tracks_for_test(tracks.to_vec(), cx);
+                });
+            });
+        });
+        match self.backend.commands.try_recv().expect("playlist fetch") {
+            BackendCommand::LoadPlaylist {
+                playlist: fetched, ..
+            } => assert_eq!(fetched.source_id, source_id),
+            command => panic!("unexpected command: {command:?}"),
+        }
+        self.no_commands();
     }
 
     /// Re-serves the catalog with the standard liked tracks plus `playlists`,
@@ -1209,5 +1244,137 @@ fn escape_dismisses_the_playlist_picker_without_sending_anything() {
     fixture.update(|window, _| assert!(window.try_find("picker-search-field").is_some()));
     fixture.press("escape");
     fixture.update(|window, _| assert!(window.try_find("picker-search-field").is_none()));
+    fixture.no_commands();
+}
+
+#[test]
+fn an_owned_playlist_menu_removes_the_row_from_it() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.open_playlist_page(owned_playlist(0, "Road trip"), &[track(0), track(1)]);
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 0usize), cx);
+        window.click(("track-actions", 0usize), cx);
+    });
+    fixture.update(|window, cx| window.click(("track-menu-remove", 0usize), cx));
+    match fixture.backend.commands.try_recv().expect("remove command") {
+        BackendCommand::RemoveFromPlaylist { source_id, uri, .. } => {
+            assert_eq!(source_id, "list-0");
+            assert_eq!(uri, "spotify:track:track-0");
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+}
+
+#[test]
+fn an_owned_playlist_menu_moves_rows_one_place_up_or_down() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.open_playlist_page(
+        owned_playlist(0, "Road trip"),
+        &[track(0), track(1), track(2)],
+    );
+    // The first row's move-up entry is disabled: opening its menu and
+    // pressing it moves nothing.
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 0usize), cx);
+        window.click(("track-actions", 0usize), cx);
+    });
+    fixture.update(|window, cx| window.click(("track-menu-move-up", 0usize), cx));
+    fixture.no_commands();
+    // The same menu is still open for the row's move-down, which inserts
+    // the row before the one after its neighbour.
+    fixture.update(|window, cx| window.click(("track-menu-move-down", 0usize), cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("move-down command")
+    {
+        BackendCommand::ReorderPlaylistTrack {
+            range_start,
+            insert_before,
+            ..
+        } => {
+            assert_eq!(range_start, 0);
+            assert_eq!(insert_before, 2);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    // And a move-up from the second row swaps with the row before it.
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 1usize), cx);
+        window.click(("track-actions", 1usize), cx);
+    });
+    fixture.update(|window, cx| window.click(("track-menu-move-up", 1usize), cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("move-up command")
+    {
+        BackendCommand::ReorderPlaylistTrack {
+            range_start,
+            insert_before,
+            ..
+        } => {
+            assert_eq!(range_start, 1);
+            assert_eq!(insert_before, 0);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+}
+
+#[test]
+fn a_playlist_the_user_does_not_own_offers_no_edit_entries() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.open_playlist_page(playlist(0, "Someone else's"), &[track(0), track(1)]);
+    fixture.update(|window, cx| {
+        window.hover(("spotify-track", 0usize), cx);
+        window.click(("track-actions", 0usize), cx);
+    });
+    fixture.update(|window, _| {
+        assert!(window.try_find(("track-menu-remove", 0usize)).is_none());
+        assert!(window.try_find(("track-menu-move-up", 0usize)).is_none());
+        assert!(window.try_find(("track-menu-move-down", 0usize)).is_none());
+    });
+    fixture.no_commands();
+}
+
+#[test]
+fn edit_details_prefills_the_name_and_saves_it_back() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.open_playlist_page(owned_playlist(0, "Road trip"), &[track(0)]);
+    fixture.update(|window, cx| window.click("playlist-edit-details", cx));
+    // The picker opens over the details form with the name prefilled, and
+    // the description fetch is on its way.
+    fixture.update(|window, _| assert!(window.try_find("picker-name-field").is_some()));
+    match fixture.backend.commands.try_recv().expect("details fetch") {
+        BackendCommand::LoadPlaylistDetails { source_id, .. } => {
+            assert_eq!(source_id, "list-0")
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    // Saving without typing keeps the prefilled name; the description stays
+    // empty because the fetch never answered in the test backend.
+    fixture.update(|window, cx| window.click("picker-create", cx));
+    match fixture.backend.commands.try_recv().expect("details save") {
+        BackendCommand::UpdatePlaylistDetails {
+            source_id,
+            name,
+            description,
+            ..
+        } => {
+            assert_eq!(source_id, "list-0");
+            assert_eq!(name, "Road trip");
+            assert_eq!(description, None);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.update(|window, _| assert!(window.try_find("picker-name-field").is_none()));
     fixture.no_commands();
 }

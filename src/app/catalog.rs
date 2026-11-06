@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::SearchKind as ResultKind;
+use gpui_kit::TestSupportExt as _;
 
 use page::PageEvent;
 use track_list::{PlaylistList, TrackList};
@@ -193,6 +194,7 @@ pub(super) struct PlaylistPage {
     loaded: bool,
     error: Option<SharedString>,
     request: Option<gpui_kit::Task<()>>,
+    session: Entity<session::Session>,
     library: Entity<library::Library>,
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
@@ -212,12 +214,153 @@ impl PlaylistPage {
             loaded: false,
             error: None,
             request: None,
+            session: services::AppServices::session(cx),
             library: services::AppServices::library(cx),
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
-            _list_subscription: page::forward(&track_list, cx),
+            // The page answers its own playlist edits — they need its
+            // backend, selection and track copy — and bubbles the rest up.
+            _list_subscription: cx.subscribe(&track_list, |this, _, event: &PageEvent, cx| {
+                match event {
+                    PageEvent::RemoveFromPlaylist(index) => this.remove_from_playlist(*index, cx),
+                    PageEvent::MovePlaylistTrack { index, up } => {
+                        this.move_playlist_track(*index, *up, cx);
+                    }
+                    event => cx.emit(event.clone()),
+                }
+            }),
             track_list,
         }
+    }
+
+    /// Whether the signed-in user may edit the playlist on show: theirs on
+    /// Spotify, identified by id because display names lie.
+    fn editable(&self, cx: &App) -> bool {
+        let user_id = self
+            .session
+            .read(cx)
+            .profile()
+            .and_then(|profile| profile.user_id.clone());
+        self.selected.as_ref().is_some_and(|playlist| {
+            playlist.provider == model::Provider::Spotify
+                && playlist
+                    .owner_id
+                    .as_ref()
+                    .is_some_and(|owner| Some(owner) == user_id.as_ref())
+        })
+    }
+
+    /// Takes `index` out of the shown playlist, everywhere its uri occurs
+    /// (Spotify's removal is by uri, so duplicates leave together).
+    fn remove_from_playlist(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(playlist) = self.selected.clone() else {
+            return;
+        };
+        let Some(track) = self.tracks.get(index) else {
+            return;
+        };
+        let Some(uri) = track.spotify_uri.clone() else {
+            return;
+        };
+        let edit_uri = uri.clone();
+        let source_id = playlist.source_id.clone();
+        let reply = request(&self.backend, |respond| {
+            BackendCommand::RemoveFromPlaylist {
+                source_id,
+                uri,
+                respond,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = reply.await;
+            let _ = this.update(cx, |page, cx| match outcome {
+                Ok(()) => {
+                    page.apply_track_edit(cx, |tracks| {
+                        tracks.retain(|track| track.spotify_uri.as_ref() != Some(&edit_uri));
+                    });
+                    page.refresh_library_counts(cx);
+                }
+                Err(error) => cx.emit(PageEvent::Failed(error)),
+            });
+        })
+        .detach();
+    }
+
+    /// Moves the row at `index` one place. Spotify's reorder is index
+    /// arithmetic: up swaps with the row before it, down with the row
+    /// after the next — insert-before `index - 1` and `index + 2`.
+    fn move_playlist_track(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        let Some(playlist) = self.selected.clone() else {
+            return;
+        };
+        if up && index == 0 {
+            return;
+        }
+        if !up && index + 1 >= self.tracks.len() {
+            return;
+        }
+        let insert_before = if up { index - 1 } else { index + 2 };
+        let source_id = playlist.source_id.clone();
+        let reply = request(&self.backend, move |respond| {
+            BackendCommand::ReorderPlaylistTrack {
+                source_id,
+                range_start: index,
+                insert_before,
+                respond,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = reply.await;
+            let _ = this.update(cx, |page, cx| match outcome {
+                Ok(()) => {
+                    page.apply_track_edit(cx, |tracks| {
+                        let item = tracks.remove(index);
+                        tracks.insert(if up { index - 1 } else { index + 1 }, item);
+                    });
+                    page.refresh_library_counts(cx);
+                }
+                Err(error) => cx.emit(PageEvent::Failed(error)),
+            });
+        })
+        .detach();
+    }
+
+    /// Applies an edit to the page's own copy of the playlist and redraws
+    /// with it; the next revalidation reconciles any deeper disagreement.
+    fn apply_track_edit(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Vec<model::Track>),
+    ) {
+        let mut tracks = self.tracks.to_vec();
+        edit(&mut tracks);
+        self.tracks = tracks.into();
+        cx.notify();
+    }
+
+    fn refresh_library_counts(&mut self, cx: &mut Context<Self>) {
+        self.library.update(cx, |library, cx| {
+            library.invalidate();
+            library.revalidate(cx);
+        });
+        cx.notify();
+    }
+
+    /// Test support: plants the track list a backend reply would have
+    /// delivered, since the isolated test backend never answers the page's
+    /// fetch. Cancels the pending fetch, so the dropped reply cannot reach
+    /// the page as an error, and renders as if loaded.
+    #[cfg(test)]
+    pub(super) fn plant_tracks_for_test(
+        &mut self,
+        tracks: Vec<model::Track>,
+        cx: &mut Context<Self>,
+    ) {
+        self.request = None;
+        self.tracks = tracks.into();
+        self.loaded = true;
+        self.error = None;
+        cx.notify();
     }
 
     /// Takes down any open row menu, for a route change no click drove.
@@ -721,6 +864,16 @@ impl Render for PlaylistPage {
             .selected
             .as_ref()
             .is_some_and(|playlist| self.library.read(cx).is_playlist_pinned(playlist));
+        let editable = self.editable(cx);
+        let edit_playlist = editable.then(|| {
+            self.selected
+                .as_ref()
+                .expect("editable implies selected")
+                .source_id
+                .clone()
+        });
+        self.track_list
+            .update(cx, |list, cx| list.set_edit_playlist(edit_playlist, cx));
         let (name, detail) = self.selected.as_ref().map_or_else(
             || {
                 (
@@ -816,7 +969,27 @@ impl Render for PlaylistPage {
                                                 cx.notify();
                                             }),
                                         ),
-                                    ),
+                                    )
+                                    .when(editable, |row| {
+                                        row.child(
+                                            components::pill(
+                                                palette,
+                                                "playlist-edit-details",
+                                                "Edit details",
+                                                false,
+                                            )
+                                            .test_support()
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(playlist) = this.selected.clone() {
+                                                        cx.emit(PageEvent::EditPlaylistDetails(
+                                                            playlist,
+                                                        ));
+                                                    }
+                                                }),
+                                            ),
+                                        )
+                                    }),
                             ),
                     ),
             )
