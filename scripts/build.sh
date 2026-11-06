@@ -51,9 +51,13 @@ if [ "${1:-}" = "build" ]; then
   mkdir -p "$libs"
   missing=$(ldd "$binary" 2>/dev/null | awk '/not found/ {print $1}' | sort -u)
   if [ -n "$missing" ]; then
-    podman run --rm -v "$PWD":/work:Z "$IMAGE" bash -c "
-      for lib in $missing; do cp -L \"/usr/lib64/\$lib\" /work/$libs/; done
-    "
+    # One library per argument, never interpolated into the script text: a
+    # list of several (the host's openssl 4 no longer ships the openssl 3
+    # the container builds against, beside the xkbcommon it also lacks)
+    # would otherwise bend the shell grammar mid-`for`.
+    podman run --rm -v "$PWD":/work:Z "$IMAGE" \
+      bash -c 'dir=$1; shift; for lib in "$@"; do cp -L "/usr/lib64/$lib" "/work/$dir/"; done' \
+      _ "$libs" $missing
   fi
   if ldd "$binary" 2>/dev/null | grep -q 'not found'; then
     echo "error: unresolved shared libraries:" >&2
