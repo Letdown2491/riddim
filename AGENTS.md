@@ -9,42 +9,14 @@ volumes for incremental builds, and installs the built binary to
 `~/.local/bin/riddim` on `build`. Set `SPOTIFY_CLIENT_ID` on the host to skip
 the setup screen at launch.
 
-CI runs all five; run them before committing:
+CI runs all four; run them before committing:
 
 ```bash
 ./scripts/build.sh build
 ./scripts/build.sh fmt --all --check
 ./scripts/build.sh clippy --all-targets
 ./scripts/build.sh test
-./scripts/build.sh test --test ui_rendering
 ```
-
-### Visual regression checks
-
-`cargo test --test ui_rendering` renders whole windows and compares them pixel
-by pixel against `tests/visual/baseline`. Any change to a view's layout or
-pixels fails it by design, including changes that only alter an element's size.
-
-The baseline is captured in the `riddim-dev` container on Linux (provenance in
-`tests/visual/baseline/manifest.json`). Renders are software-rasterized
-(lavapipe), so they are repeatable across machines but not identical to
-GPU-composited output — judge a change by *where* the pixels differ rather
-than by the pass or fail: an unintended layout shift moves controls that the
-change should not have touched.
-
-To accept an intended visual change, review the actual renders in
-`target/ui-artifacts`, re-record the baseline, update `manifest.json`
-provenance, and commit:
-
-```bash
-RIDDIM_UI_BASELINE=/work/tests/visual/baseline \
-  ./scripts/build.sh test --test ui_rendering -- --record
-```
-
-(The env var must be a path as the test sees it inside the container, where
-the repo is mounted at `/work`; a host path like `$PWD/tests/visual/baseline`
-does not exist there and the recording silently lands in the container's
-ephemeral layer.)
 
 ## Platform Notes
 
