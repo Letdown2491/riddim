@@ -526,6 +526,118 @@ fn queue_keyboard_activation_preserves_playback_and_reports_expansion() {
     }
 }
 
+/// Plants a playing track with three queued behind it and opens the drawer,
+/// the starting point for the queue-editing tests.
+fn open_queue_with_three_upcoming(fixture: &mut Fixture) {
+    fixture.player_event(BackendEvent::PlaybackSnapshotLoaded {
+        current: track(0),
+        next: vec![track(1), track(2), track(3)],
+        position_ms: 0,
+    });
+    fixture.update(|window, cx| window.click("queue-toggle", cx));
+    fixture.update(|window, _| assert!(window.find("close-queue").visible()));
+    fixture.no_commands();
+}
+
+#[test]
+fn queue_edit_menu_opens_without_playing_and_dismisses_outside() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, _| {
+        assert!(window.try_find(("queue-menu-up", 0usize)).is_some());
+        assert!(window.try_find(("queue-menu-down", 0usize)).is_some());
+        assert!(window.try_find(("queue-menu-remove", 0usize)).is_some());
+    });
+    fixture.no_commands();
+
+    let elsewhere = fixture.update(|window, _| window.find("queue-current").bounds().center());
+    fixture.mouse_down(elsewhere);
+    fixture.mouse_up(elsewhere);
+    fixture.update(|window, _| {
+        assert!(window.try_find(("queue-menu-remove", 0usize)).is_none());
+    });
+    fixture.no_commands();
+}
+
+#[test]
+fn removing_from_the_queue_targets_the_drawer_position() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-remove", 0usize), cx));
+    match fixture.backend.commands.try_recv().expect("queue remove") {
+        BackendCommand::RemoveFromQueue { index } => assert_eq!(index, 0),
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.update(|window, _| {
+        assert!(window.try_find(("queue-menu-remove", 0usize)).is_none());
+    });
+    fixture.no_commands();
+}
+
+#[test]
+fn moving_a_queued_track_sends_its_direction() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-down", 0usize), cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("queue move down")
+    {
+        BackendCommand::ReorderQueueTrack { index, up } => {
+            assert_eq!((index, up), (0, false));
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+
+    fixture.update(|window, cx| window.hover(("queue-track", 1usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 1usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-up", 1usize), cx));
+    match fixture.backend.commands.try_recv().expect("queue move up") {
+        BackendCommand::ReorderQueueTrack { index, up } => {
+            assert_eq!((index, up), (1, true));
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+}
+
+#[test]
+fn queue_move_entries_gray_out_at_the_edges_of_the_upcoming_list() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    // First upcoming: Move up is disabled and clicking it does nothing.
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-up", 0usize), cx));
+    fixture.no_commands();
+
+    // Toggling the More button puts the first menu away before the last
+    // row's menu opens, so only one menu is ever showing.
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, _| {
+        assert!(window.try_find(("queue-menu-up", 0usize)).is_none());
+    });
+
+    // Last upcoming: Move down is disabled and clicking it does nothing.
+    fixture.update(|window, cx| window.hover(("queue-track", 2usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 2usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-down", 2usize), cx));
+    fixture.no_commands();
+}
+
 #[test]
 fn duplicate_track_actions_preserve_row_index() {
     let mut fixture = Fixture::new(false);

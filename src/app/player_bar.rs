@@ -561,10 +561,20 @@ pub(super) struct CloseQueue;
 
 impl EventEmitter<CloseQueue> for QueueDrawer {}
 
+/// The square the hover-revealed More button occupies at the end of each
+/// upcoming row.
+const QUEUE_ACTIONS_SIZE: Rems = Rems(1.75);
+const QUEUE_MENU_OFFSET: Rems = Rems(0.25);
+const QUEUE_MENU_WINDOW_MARGIN: Rems = Rems(0.5);
+
 /// The slide-over queue panel.
 pub(super) struct QueueDrawer {
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
+    /// The upcoming row whose action menu is open, keyed by source ID and
+    /// drawer index so the same track queued twice opens only the row that
+    /// was clicked.
+    menu_open: Option<(String, usize)>,
 }
 
 impl QueueDrawer {
@@ -572,10 +582,11 @@ impl QueueDrawer {
         Self {
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
+            menu_open: None,
         }
     }
 
-    fn drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn drawer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = appearance::Appearance::palette(cx);
         let player = self.player.read(cx);
         let queue = player.queue().clone();
@@ -614,7 +625,10 @@ impl QueueDrawer {
                     .child(
                         components::icon_button(palette, "close-queue", RiddimIcon::Close)
                             .test_support()
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(CloseQueue))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu_open = None;
+                                cx.emit(CloseQueue)
+                            })),
                     ),
             )
             .child(components::section_label(palette, "Now playing"))
@@ -622,6 +636,7 @@ impl QueueDrawer {
                 now_playing
                     .map(|track| {
                         self.row(palette, "queue-current", track, true)
+                            .test_support()
                             .into_any_element()
                     })
                     .unwrap_or_else(|| {
@@ -641,13 +656,13 @@ impl QueueDrawer {
                         uniform_list(
                             "queue-tracks",
                             queue_count,
-                            cx.processor(move |this, range: Range<usize>, _, cx| {
+                            cx.processor(move |this, range: Range<usize>, window, cx| {
                                 range
                                     .map(|index| {
                                         let track = queue[index].clone();
                                         let playback_context = playback_context.clone();
                                         let row =
-                                            this.row(palette, ("queue-track", index), track, false);
+                                            this.upcoming_row(palette, track, index, window, cx);
                                         components::control(palette, row)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.player.update(cx, |player, cx| {
@@ -658,6 +673,7 @@ impl QueueDrawer {
                                                     )
                                                 });
                                             }))
+                                            .test_support()
                                             .into_any_element()
                                     })
                                     .collect()
@@ -744,6 +760,155 @@ impl QueueDrawer {
                     .text_xs()
                     .text_color(rgb(palette.text_muted))
                     .child(format_duration(track.duration_ms)),
+            )
+    }
+
+    /// An upcoming row with the hover-revealed More button at its end and,
+    /// when this row's menu is open, the anchored edit menu. Click-to-play is
+    /// attached by the caller; the More button stops propagation so opening
+    /// the menu does not also start the track.
+    /// An upcoming row with the hover-revealed More button at its end and,
+    /// when this row's menu is open, the anchored edit menu. Click-to-play is
+    /// attached by the caller; the More button stops propagation so opening
+    /// the menu does not also start the track.
+    fn upcoming_row(
+        &mut self,
+        palette: RiddimPalette,
+        track: model::Track,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let row_group: SharedString = format!("queue-row:{}:{}", track.source_id, index).into();
+        let menu_open = self
+            .menu_open
+            .as_ref()
+            .is_some_and(|(source_id, menu_index)| {
+                menu_index == &index && source_id == &track.source_id
+            });
+        let menu = menu_open
+            .then(|| self.queue_menu(palette, index, cx))
+            .map(IntoElement::into_any_element);
+        let source_id = track.source_id.clone();
+        let rem_size = window.rem_size();
+
+        self.row(palette, ("queue-track", index), track, false)
+            .group(row_group.clone())
+            .child(
+                div()
+                    .relative()
+                    .size(QUEUE_ACTIONS_SIZE)
+                    .flex_none()
+                    .child(
+                        components::button(palette, ("queue-actions", index))
+                            .test_support()
+                            .size(QUEUE_ACTIONS_SIZE)
+                            .rounded_full()
+                            .hover(|style| style.bg(rgb(palette.control)))
+                            .active(|style| style.bg(rgb(palette.control_hover)))
+                            .when(menu_open, |button| button.bg(rgb(palette.control)))
+                            .when(!menu_open, |button| {
+                                button
+                                    .invisible()
+                                    .group_hover(row_group, |style| style.visible())
+                            })
+                            .child(components::icon(
+                                RiddimIcon::More,
+                                tokens::CONTROL_ICON,
+                                palette.text_primary,
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.menu_open = if menu_open {
+                                    None
+                                } else {
+                                    Some((source_id.clone(), index))
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(menu, |anchor, menu| {
+                        let menu_offset = point(
+                            QUEUE_ACTIONS_SIZE.to_pixels(rem_size),
+                            QUEUE_MENU_OFFSET.to_pixels(rem_size),
+                        );
+                        let menu_window_margin = QUEUE_MENU_WINDOW_MARGIN.to_pixels(rem_size);
+                        anchor.child(deferred(
+                            anchored()
+                                .offset(menu_offset)
+                                .anchor(Anchor::TopRight)
+                                .snap_to_window_with_margin(menu_window_margin)
+                                .child(menu),
+                        ))
+                    }),
+            )
+    }
+
+    /// The edit menu for an upcoming row: move it within the queue or drop
+    /// it. The move entries gray out at the edges of the upcoming list,
+    /// mirroring the playlist row menu.
+    fn queue_menu(&self, palette: RiddimPalette, index: usize, cx: &mut Context<Self>) -> Div {
+        let queue_len = self.player.read(cx).queue().len();
+        let up_id = ("queue-menu-up", index);
+        let down_id = ("queue-menu-down", index);
+        let remove_id = ("queue-menu-remove", index);
+        let separator = || {
+            div()
+                .mx_1()
+                .my_1()
+                .border_t_1()
+                .border_color(rgb(palette.border))
+        };
+
+        components::menu_surface(palette)
+            .on_mouse_up_out(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.menu_open.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                if index > 0 {
+                    components::text_menu_item(palette, up_id, "Move up").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.menu_open = None;
+                            this.player
+                                .update(cx, |player, cx| player.move_queue_track(index, true, cx));
+                            cx.notify();
+                        },
+                    ))
+                } else {
+                    components::disabled_text_menu_item(palette, up_id, "Move up")
+                }
+                .test_support(),
+            )
+            .child(
+                if index + 1 < queue_len {
+                    components::text_menu_item(palette, down_id, "Move down").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.menu_open = None;
+                            this.player
+                                .update(cx, |player, cx| player.move_queue_track(index, false, cx));
+                            cx.notify();
+                        },
+                    ))
+                } else {
+                    components::disabled_text_menu_item(palette, down_id, "Move down")
+                }
+                .test_support(),
+            )
+            .child(separator())
+            .child(
+                components::text_menu_item(palette, remove_id, "Remove from queue")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu_open = None;
+                        this.player
+                            .update(cx, |player, cx| player.remove_from_queue(index, cx));
+                        cx.notify();
+                    }))
+                    .test_support(),
             )
     }
 }
