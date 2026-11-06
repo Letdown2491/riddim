@@ -40,9 +40,14 @@ impl Workspace {
     pub(super) fn dismiss_overlay(
         &mut self,
         _: &DismissOverlay,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The picker is the topmost overlay, so Escape answers it first.
+        if self.picker.read(cx).is_open() {
+            self.close_picker(window, cx);
+            return;
+        }
         // An in-flight scrub is the most immediate thing Escape can undo, so it
         // takes precedence over closing whatever is open behind it.
         if self.player_bar.update(cx, |bar, cx| bar.cancel_scrub(cx)) {
@@ -139,6 +144,7 @@ impl Workspace {
         self.library.update(cx, |library, cx| library.clear(cx));
         self.clear_pages(window, cx);
         self.player.update(cx, |player, cx| player.clear(cx));
+        self.picker.update(cx, |picker, cx| picker.close(cx));
         self.last_error = None;
         self.action_notice = None;
         cx.notify();
@@ -255,13 +261,15 @@ impl Workspace {
         self.close_track_menus(cx);
         self.session
             .update(cx, |session, cx| session.cancel_app_change(cx));
+        self.picker.update(cx, |picker, cx| picker.close(cx));
         cx.notify();
     }
 
     pub(super) fn handle_page_event(
         &mut self,
-        _: Entity<impl EventEmitter<page::PageEvent> + 'static>,
+        _: &Entity<impl EventEmitter<page::PageEvent> + 'static>,
         event: &page::PageEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let origin = self.router.route();
@@ -272,7 +280,31 @@ impl Workspace {
             page::PageEvent::OpenAlbum(album) => self.open_album(album.clone(), origin, cx),
             page::PageEvent::OpenShow(show) => self.open_show(show.clone(), origin, cx),
             page::PageEvent::StartRadio(track) => self.start_track_radio(track.clone(), cx),
+            page::PageEvent::AddToPlaylist(track) => {
+                self.close_account_menu(cx);
+                self.close_queue(cx);
+                self.picker.update(cx, |picker, cx| {
+                    picker.open_for_track(track.clone(), window, cx)
+                });
+            }
         }
+        cx.notify();
+    }
+
+    /// Opens the picker straight to the create form, from the sidebar's
+    /// "New playlist" row. Anything else overlaying the page goes first.
+    pub(super) fn open_picker_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_account_menu(cx);
+        self.close_queue(cx);
+        self.picker
+            .update(cx, |picker, cx| picker.open_for_create(window, cx));
+        cx.notify();
+    }
+
+    /// Dismisses the picker and hands the keyboard back to the workspace.
+    pub(super) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.update(cx, |picker, cx| picker.close(cx));
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 

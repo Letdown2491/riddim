@@ -9,6 +9,8 @@ pub(super) enum SidebarEvent {
         playlist: model::Playlist,
         origin: Route,
     },
+    /// Opens the playlist picker straight to its create form.
+    NewPlaylist,
 }
 
 /// A library route the rail links to.
@@ -292,7 +294,8 @@ impl Sidebar {
             .px_2p5()
             .child(components::section_label(palette, "Pinned Playlists"));
         let pinned_playlists = self.library.read(cx).pinned_playlists().clone();
-        let show_pinned = if self.library.read(cx).local_loaded() {
+        let show_pinned = self.library.read(cx).local_loaded();
+        if show_pinned {
             for (index, playlist) in pinned_playlists.iter().cloned().enumerate() {
                 let selected_playlist = playlist.clone();
                 pinned_section = pinned_section.child(
@@ -311,10 +314,26 @@ impl Sidebar {
                         })),
                 );
             }
-            !pinned_playlists.is_empty()
-        } else {
-            false
-        };
+            pinned_section = pinned_section.child(
+                components::flush_button(palette, "new-playlist")
+                    .test_support()
+                    .h_8()
+                    .rounded_lg()
+                    .justify_start()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(components::icon(
+                        RiddimIcon::Plus,
+                        tokens::CONTROL_ICON,
+                        palette.text,
+                    ))
+                    .child("New playlist")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(SidebarEvent::NewPlaylist);
+                    })),
+            );
+        }
         let toggle_focus_visible = components::is_focus_visible(&self.toggle_focus, window);
         let brand_fill = div()
             .h_12()

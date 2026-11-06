@@ -138,6 +138,13 @@ impl Library {
         cx.notify();
     }
 
+    /// Forces the next `revalidate` past its debounce, for when something the
+    /// listener just did (a new playlist, say) made the catalog stale on
+    /// Spotify's side and no head probe could know it.
+    pub(super) fn invalidate(&mut self) {
+        self.refreshed_at = None;
+    }
+
     pub(super) fn set_playlist_pinned(
         &mut self,
         playlist: model::Playlist,

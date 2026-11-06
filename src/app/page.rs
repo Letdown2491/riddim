@@ -14,6 +14,9 @@ pub(super) enum PageEvent {
     OpenAlbum(model::AlbumRef),
     OpenShow(model::Show),
     StartRadio(model::Track),
+    /// Opens the add-to-playlist picker over the whole workspace; the
+    /// choice of destination happens there, not in the page.
+    AddToPlaylist(model::Track),
 }
 
 /// Re-emits every event a nested page part raises, unchanged.
