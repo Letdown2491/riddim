@@ -250,6 +250,49 @@ impl PlaylistPage {
         })
     }
 
+    /// Whether the header should offer following the playlist on show:
+    /// Spotify's, and not one the user owns — their own are always in the
+    /// library, so the toggle would have nothing to say.
+    fn followable(&self, cx: &App) -> bool {
+        self.selected.as_ref().is_some_and(|playlist| {
+            playlist.provider == model::Provider::Spotify && !self.editable(cx)
+        })
+    }
+
+    /// Whether the library's last walk carried the playlist on show — the
+    /// followed state, owned or not.
+    fn followed(&self, cx: &App) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|playlist| self.library.read(cx).contains_playlist(&playlist.source_id))
+    }
+
+    /// Follows or unfollows the playlist on show — Spotify's save-to-library
+    /// folded into the Library API. The revalidation walk then settles the
+    /// new state into the sidebar and this header; nothing flips before the
+    /// write is confirmed.
+    fn set_playlist_followed(&mut self, followed: bool, cx: &mut Context<Self>) {
+        let Some(playlist) = self.selected.clone() else {
+            return;
+        };
+        let source_id = playlist.source_id.clone();
+        let reply = request(&self.backend, move |respond| {
+            BackendCommand::SetPlaylistFollowed {
+                source_id,
+                followed,
+                respond,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = reply.await;
+            let _ = this.update(cx, |page, cx| match outcome {
+                Ok(()) => page.refresh_library(cx),
+                Err(error) => cx.emit(PageEvent::Failed(error)),
+            });
+        })
+        .detach();
+    }
+
     /// Takes `index` out of the shown playlist, everywhere its uri occurs
     /// (Spotify's removal is by uri, so duplicates leave together).
     fn remove_from_playlist(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -278,7 +321,7 @@ impl PlaylistPage {
                     page.apply_track_edit(cx, |tracks| {
                         tracks.retain(|track| track.spotify_uri.as_ref() != Some(&edit_uri));
                     });
-                    page.refresh_library_counts(cx);
+                    page.refresh_library(cx);
                 }
                 Err(error) => cx.emit(PageEvent::Failed(error)),
             });
@@ -317,7 +360,7 @@ impl PlaylistPage {
                         let item = tracks.remove(index);
                         tracks.insert(if up { index - 1 } else { index + 1 }, item);
                     });
-                    page.refresh_library_counts(cx);
+                    page.refresh_library(cx);
                 }
                 Err(error) => cx.emit(PageEvent::Failed(error)),
             });
@@ -338,7 +381,10 @@ impl PlaylistPage {
         cx.notify();
     }
 
-    fn refresh_library_counts(&mut self, cx: &mut Context<Self>) {
+    /// Sends the library into a revalidation walk, so the sidebar and this
+    /// page's header catch up with a finished write — counts, names, and
+    /// the followed set alike.
+    fn refresh_library(&mut self, cx: &mut Context<Self>) {
         self.library.update(cx, |library, cx| {
             library.invalidate();
             library.revalidate(cx);
@@ -865,6 +911,8 @@ impl Render for PlaylistPage {
             .as_ref()
             .is_some_and(|playlist| self.library.read(cx).is_playlist_pinned(playlist));
         let editable = self.editable(cx);
+        let followable = self.followable(cx);
+        let followed = self.followed(cx);
         let edit_playlist = editable.then(|| {
             self.selected
                 .as_ref()
@@ -986,6 +1034,22 @@ impl Render for PlaylistPage {
                                                             playlist,
                                                         ));
                                                     }
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(followable, |row| {
+                                        row.child(
+                                            components::pill(
+                                                palette,
+                                                "playlist-follow",
+                                                if followed { "Following" } else { "Follow" },
+                                                followed,
+                                            )
+                                            .test_support()
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.set_playlist_followed(!followed, cx);
                                                 }),
                                             ),
                                         )

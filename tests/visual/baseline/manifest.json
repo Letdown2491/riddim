@@ -37,7 +37,7 @@
   },
   "reduced_motion": true,
   "window_active": true,
-  "capture_run": "recorded locally in the riddim-dev container (no hosted capture) after redrawing all icons and the mark as original artwork; re-recorded at 0.1.1 with every frame byte-identical (the settings version row falls outside all captured frames); re-recorded for the playlist-editing picker — the sidebar's Pinned Playlists section gained a persistent \"New playlist\" row (shifting every whole-window workspace scene) and a new playlist-picker scene covers the modal; re-recorded for playlist editing — two new scenes (owned-playlist, playlist-details) cover the owned page's \"Edit details\" pill and the details editor modal, with no existing scene's pixels changed",
+  "capture_run": "recorded locally in the riddim-dev container (no hosted capture) after redrawing all icons and the mark as original artwork; re-recorded at 0.1.1 with every frame byte-identical (the settings version row falls outside all captured frames); re-recorded for the playlist-editing picker — the sidebar's Pinned Playlists section gained a persistent \"New playlist\" row (shifting every whole-window workspace scene) and a new playlist-picker scene covers the modal; re-recorded for playlist editing — new scenes cover the owned page's \"Edit details\" pill and the details editor modal (owned-playlist, playlist-details), then the follow toggle's two states on a playlist the user does not own (unfollowed-playlist, followed-playlist), with no existing scene's pixels changed",
   "matching_run": "same capture, repeatable render verified twice per scene",
   "rust": "1.97.1",
   "keyboard_focus_details": {

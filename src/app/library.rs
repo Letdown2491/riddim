@@ -131,6 +131,15 @@ impl Library {
         })
     }
 
+    /// Whether the last walk carried `source_id` — for a playlist, that the
+    /// signed-in user follows it. The walk carries followed and owned alike,
+    /// so ownership is for the caller to discount.
+    pub(super) fn contains_playlist(&self, source_id: &str) -> bool {
+        self.playlists
+            .iter()
+            .any(|playlist| playlist.source_id == source_id)
+    }
+
     /// Marks the catalog as settled without contents, for when the fetch failed.
     pub(super) fn mark_loaded(&mut self, cx: &mut Context<Self>) {
         self.loaded = true;
