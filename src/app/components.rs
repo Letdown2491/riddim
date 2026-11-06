@@ -7,6 +7,7 @@
 use super::*;
 
 use gpui_kit::ImageSource;
+use gpui_kit::TestSupportExt as _;
 
 /// The keyboard focus ring's stroke, the same physical width as `border_2`.
 const FOCUS_RING_WIDTH: Pixels = px(2.);
@@ -187,6 +188,7 @@ pub(super) fn action_notice_banner(
             .child(
                 icon_button(palette, "dismiss-action-notice", RiddimIcon::Close)
                     .size_8()
+                    .test_support()
                     .on_click(on_dismiss),
             ),
     )

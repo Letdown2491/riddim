@@ -1,6 +1,6 @@
 use super::{
-    BackendProbe, initialize, owned_playlist, playlist, press_key, primary_modifier, settle,
-    tab_to, track, workspace,
+    BackendProbe, MAX_TAB_STOPS, initialize, owned_playlist, playlist, press_key, primary_modifier,
+    settle, tab_to, track, workspace,
 };
 use crate::app::{
     COLLAPSED_SIDEBAR_WIDTH, EXPANDED_SIDEBAR_WIDTH, Route, Workspace, appearance, assets,
@@ -13,9 +13,9 @@ use crate::storage::ThemePreference;
 use gpui_kit::component::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt};
 use gpui_kit::{
-    AnyView, App, AppContext, HeadlessAppContext, InputEvent as _, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, Point, Size, WeakEntity, Window,
-    WindowHandle, point, px, size,
+    AnyView, App, AppContext, ElementId, HeadlessAppContext, InputEvent as _, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, Point, Size, WeakEntity,
+    Window, WindowHandle, point, px, size,
 };
 use std::sync::Arc;
 
@@ -325,7 +325,7 @@ impl Fixture {
         self.update(|window, _| window.find(id).focused() == Some(true))
     }
 
-    fn tab_to(&mut self, id: &'static str) {
+    fn tab_to(&mut self, id: impl Into<ElementId>) {
         tab_to(&mut self.cx, self.window.into(), id);
     }
 }
@@ -635,6 +635,127 @@ fn queue_move_entries_gray_out_at_the_edges_of_the_upcoming_list() {
     fixture.update(|window, cx| window.hover(("queue-track", 2usize), cx));
     fixture.update(|window, cx| window.click(("queue-actions", 2usize), cx));
     fixture.update(|window, cx| window.click(("queue-menu-down", 2usize), cx));
+    fixture.no_commands();
+}
+
+#[test]
+fn escape_takes_down_the_queue_menu_before_the_drawer() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, _| assert!(window.try_find(("queue-menu-remove", 0usize)).is_some()));
+
+    // The first press spends itself on the row menu.
+    fixture.press("escape");
+    fixture.update(|window, _| {
+        assert!(window.try_find(("queue-menu-remove", 0usize)).is_none());
+        assert!(window.try_find("close-queue").is_some());
+    });
+
+    // The second one closes the drawer.
+    fixture.press("escape");
+    fixture.update(|window, _| assert!(window.try_find("close-queue").is_none()));
+    fixture.no_commands();
+}
+
+#[test]
+fn keyboard_focus_reveals_the_queue_row_more_button() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, _| {
+        assert!(!window.find(("queue-actions", 0usize)).visible());
+    });
+    // Tabbing through the drawer has to light the More button up: keyboard
+    // focus has no hover to reveal it. The button's focus handle is its own,
+    // so the reveal itself is what the walk asserts.
+    for _ in 0..MAX_TAB_STOPS {
+        let revealed = fixture.update(|window, _| window.find(("queue-actions", 0usize)).visible());
+        if revealed {
+            return;
+        }
+        fixture.press("tab");
+    }
+    panic!("Tab never revealed the queue row More button");
+}
+
+#[test]
+fn queuing_a_track_confirms_with_a_notice() {
+    let mut fixture = Fixture::new(false);
+    fixture.player_event(BackendEvent::PlaybackSnapshotLoaded {
+        current: track(0),
+        next: vec![track(1)],
+        position_ms: 0,
+    });
+
+    fixture.update(|window, cx| window.hover(("spotify-track", 2usize), cx));
+    fixture.update(|window, cx| window.click(("track-actions", 2usize), cx));
+    fixture.update(|window, cx| window.click(("track-menu-next", 2usize), cx));
+    match fixture.backend.commands.try_recv().expect("queue add") {
+        BackendCommand::PlayNext(_) => {}
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.update(|window, _| {
+        assert!(window.try_find("dismiss-action-notice").is_some());
+    });
+    fixture.no_commands();
+}
+
+#[test]
+fn a_delivered_queue_add_records_a_landing_for_the_drawer() {
+    let mut fixture = Fixture::new(false);
+    fixture.player_event(BackendEvent::PlaybackSnapshotLoaded {
+        current: track(0),
+        next: vec![track(1)],
+        position_ms: 0,
+    });
+
+    // The landing only counts once the backend reports the context the
+    // addition produced; before that there is nothing to scroll to.
+    fixture.update(|window, cx| window.hover(("spotify-track", 2usize), cx));
+    fixture.update(|window, cx| window.click(("track-actions", 2usize), cx));
+    fixture.update(|window, cx| window.click(("track-menu-next", 2usize), cx));
+    match fixture.backend.commands.try_recv().expect("play next") {
+        BackendCommand::PlayNext(_) => {}
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.update(|_, cx| {
+        assert_eq!(services::AppServices::player(cx).read(cx).landing(), None);
+    });
+
+    // "Play next" lands the track first among the upcoming rows.
+    fixture.player_event(BackendEvent::PlaybackContext {
+        current: track(0),
+        next: vec![track(2), track(1)],
+    });
+    fixture.update(|_, cx| {
+        assert_eq!(
+            services::AppServices::player(cx).read(cx).landing(),
+            Some((1, 0))
+        );
+    });
+
+    // "Add to queue" lands it at the end, tagged as a new landing even
+    // though a longer queue puts later adds on the same row.
+    fixture.update(|window, cx| window.hover(("spotify-track", 3usize), cx));
+    fixture.update(|window, cx| window.click(("track-actions", 3usize), cx));
+    fixture.update(|window, cx| window.click(("track-menu-queue", 3usize), cx));
+    match fixture.backend.commands.try_recv().expect("add to queue") {
+        BackendCommand::AppendToQueue(_) => {}
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.player_event(BackendEvent::PlaybackContext {
+        current: track(0),
+        next: vec![track(2), track(1), track(3)],
+    });
+    fixture.update(|_, cx| {
+        assert_eq!(
+            services::AppServices::player(cx).read(cx).landing(),
+            Some((2, 2))
+        );
+    });
     fixture.no_commands();
 }
 

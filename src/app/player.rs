@@ -30,6 +30,16 @@ pub(super) struct PlaybackUnavailable;
 
 impl EventEmitter<PlaybackUnavailable> for Player {}
 
+/// Where a just-queued track was placed, so the queue drawer can bring it
+/// into view once the backend reports the updated context.
+#[derive(Clone, Copy)]
+enum QueueLanding {
+    /// "Play next" puts it first among the upcoming rows.
+    Next,
+    /// "Add to queue" puts it at the end.
+    End,
+}
+
 /// Playback state that belongs to the process rather than to a window.
 pub(super) struct Player {
     backend: BackendHandle,
@@ -56,6 +66,13 @@ pub(super) struct Player {
     /// optimistically between reports.
     options: soloist::PlaybackOptions,
     error: Option<SharedString>,
+    /// The queue add accepted by the backend but not yet reflected in a
+    /// reported context, recorded optimistically at deliver time.
+    pending_landing: Option<QueueLanding>,
+    /// The drawer index the last queue add landed at, tagged with a
+    /// generation so landing on the same row twice still counts as new.
+    landing: Option<(u64, usize)>,
+    landing_generation: u64,
 }
 
 impl Player {
@@ -77,6 +94,9 @@ impl Player {
             volume_dragging: false,
             options: soloist::PlaybackOptions::default(),
             error: None,
+            pending_landing: None,
+            landing: None,
+            landing_generation: 0,
         }
     }
 
@@ -320,11 +340,26 @@ impl Player {
     }
 
     pub(super) fn play_next(&mut self, track: model::Track, cx: &mut Context<Self>) -> bool {
-        self.deliver(BackendCommand::PlayNext(track), cx)
+        let delivered = self.deliver(BackendCommand::PlayNext(track), cx);
+        if delivered {
+            self.pending_landing = Some(QueueLanding::Next);
+        }
+        delivered
     }
 
     pub(super) fn append_to_queue(&mut self, track: model::Track, cx: &mut Context<Self>) -> bool {
-        self.deliver(BackendCommand::AppendToQueue(track), cx)
+        let delivered = self.deliver(BackendCommand::AppendToQueue(track), cx);
+        if delivered {
+            self.pending_landing = Some(QueueLanding::End);
+        }
+        delivered
+    }
+
+    /// The drawer index the most recent queue add landed at, tagged with a
+    /// generation so the drawer can tell an already-scrolled landing from a
+    /// new one on the same row.
+    pub(super) fn landing(&self) -> Option<(u64, usize)> {
+        self.landing
     }
 
     pub(super) fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
@@ -451,6 +486,8 @@ impl Player {
         self.clock.reset(0, cx.background_executor().now());
         self.saved_position_ms = 0;
         self.error = None;
+        self.pending_landing = None;
+        self.landing = None;
         cx.notify();
     }
 
@@ -599,6 +636,14 @@ impl Player {
                     track.provider != current.provider || track.source_id != current.source_id
                 });
                 self.adopt_context(current, next);
+                if let Some(landing) = self.pending_landing.take() {
+                    self.landing_generation += 1;
+                    let index = match landing {
+                        QueueLanding::Next => 0,
+                        QueueLanding::End => self.queue.len().saturating_sub(1),
+                    };
+                    self.landing = Some((self.landing_generation, index));
+                }
                 if changed {
                     self.loading = true;
                     self.history_pending = true;

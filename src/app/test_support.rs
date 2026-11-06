@@ -168,10 +168,6 @@ pub(super) fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
     }
 }
 
-/// More Tab stops than any Riddim window has, so a Tab walk that runs past it
-/// has missed its target.
-const MAX_TAB_STOPS: usize = 64;
-
 /// Presses and releases `key`, then lets the window settle. A literal space is
 /// sent as the space key, so text can be typed a character at a time.
 pub(super) fn press_key(cx: &mut HeadlessAppContext, window: AnyWindowHandle, key: &str) {
@@ -185,12 +181,21 @@ pub(super) fn press_key(cx: &mut HeadlessAppContext, window: AnyWindowHandle, ke
     settle(cx, window);
 }
 
+/// How many Tab presses the tab helpers give a focus target to be reached,
+/// an upper bound well past the longest tab order the window can build.
+pub(super) const MAX_TAB_STOPS: usize = 64;
+
 /// Presses Tab until `id` has keyboard focus, as a keyboard user would.
-pub(super) fn tab_to(cx: &mut HeadlessAppContext, window: AnyWindowHandle, id: &'static str) {
+pub(super) fn tab_to(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    id: impl Into<ElementId>,
+) {
+    let id = id.into();
     for _ in 0..MAX_TAB_STOPS {
         let focused = cx
             .update_window(window, |_, window, _| {
-                window.find(id).focused() == Some(true)
+                window.find(id.clone()).focused() == Some(true)
             })
             .expect("fixture focus");
         if focused {

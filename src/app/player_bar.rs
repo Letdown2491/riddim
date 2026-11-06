@@ -575,6 +575,12 @@ pub(super) struct QueueDrawer {
     /// drawer index so the same track queued twice opens only the row that
     /// was clicked.
     menu_open: Option<(String, usize)>,
+    /// Scrolls the upcoming list, so a track the user just queued can be
+    /// brought into view even when the list had scrolled elsewhere.
+    scroll_handle: gpui_kit::UniformListScrollHandle,
+    /// The queue-add landing generation already scrolled to, so the same
+    /// landing does not re-scroll on every redraw.
+    scrolled_for: Option<u64>,
 }
 
 impl QueueDrawer {
@@ -583,7 +589,20 @@ impl QueueDrawer {
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
             menu_open: None,
+            scroll_handle: gpui_kit::UniformListScrollHandle::new(),
+            scrolled_for: None,
         }
+    }
+
+    /// Takes down the row action menu, reporting whether one was open so the
+    /// workspace's Escape ladder can spend the keypress on the menu before
+    /// spending the next on the drawer itself.
+    pub(super) fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.menu_open.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn drawer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -594,6 +613,18 @@ impl QueueDrawer {
         let context_offset = usize::from(player.now_playing().is_some());
         let playback_context = player.context().clone();
         let now_playing = player.now_playing().cloned();
+        let landing = player.landing();
+
+        // A track the user just queued is the thing they want to see; the
+        // generation tag keeps this to one scroll per add even when it lands
+        // on a row the previous add already reached.
+        if let Some((generation, index)) = landing
+            && self.scrolled_for != Some(generation)
+        {
+            self.scrolled_for = Some(generation);
+            self.scroll_handle
+                .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
+        }
 
         div()
             .occlude()
@@ -680,7 +711,8 @@ impl QueueDrawer {
                             }),
                         )
                         .flex_1()
-                        .min_h_0(),
+                        .min_h_0()
+                        .track_scroll(&self.scroll_handle),
                     ),
             )
     }
@@ -767,10 +799,6 @@ impl QueueDrawer {
     /// when this row's menu is open, the anchored edit menu. Click-to-play is
     /// attached by the caller; the More button stops propagation so opening
     /// the menu does not also start the track.
-    /// An upcoming row with the hover-revealed More button at its end and,
-    /// when this row's menu is open, the anchored edit menu. Click-to-play is
-    /// attached by the caller; the More button stops propagation so opening
-    /// the menu does not also start the track.
     fn upcoming_row(
         &mut self,
         palette: RiddimPalette,
@@ -809,8 +837,14 @@ impl QueueDrawer {
                             .when(menu_open, |button| button.bg(rgb(palette.control)))
                             .when(!menu_open, |button| {
                                 button
-                                    .invisible()
-                                    .group_hover(row_group, |style| style.visible())
+                                    // Hidden with opacity rather than
+                                    // visibility, which would take the button
+                                    // off the tab ring entirely; keyboard
+                                    // focus then reveals it the way a
+                                    // pointer's hover does.
+                                    .opacity(0.)
+                                    .group_hover(row_group, |style| style.opacity(1.))
+                                    .focus_visible(|style| style.opacity(1.))
                             })
                             .child(components::icon(
                                 RiddimIcon::More,

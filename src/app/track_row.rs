@@ -256,8 +256,14 @@ impl RenderOnce for TrackRow {
                             .when(self.menu_open, |button| button.bg(rgb(palette.control)))
                             .when(!self.menu_open, |button| {
                                 button
-                                    .invisible()
-                                    .group_hover(row_group, |style| style.visible())
+                                    // Hidden with opacity rather than
+                                    // visibility, which would take the button
+                                    // off the tab ring entirely; keyboard
+                                    // focus then reveals it the way a
+                                    // pointer's hover does.
+                                    .opacity(0.)
+                                    .group_hover(row_group, |style| style.opacity(1.))
+                                    .focus_visible(|style| style.opacity(1.))
                             })
                             .child(components::icon(
                                 RiddimIcon::More,
@@ -509,8 +515,13 @@ impl RenderOnce for PlaylistRow {
                 .size_8()
                 .when(!self.is_current, |button| {
                     button
-                        .invisible()
-                        .group_hover(row_group, |style| style.visible())
+                        // Hidden with opacity rather than visibility, which
+                        // would take the button off the tab ring entirely;
+                        // keyboard focus then reveals it the way a pointer's
+                        // hover does.
+                        .opacity(0.)
+                        .group_hover(row_group, |style| style.opacity(1.))
+                        .focus_visible(|style| style.opacity(1.))
                 })
                 .when_some(self.on_play, |button, handler| {
                     button.on_click(move |event, window, cx| {
