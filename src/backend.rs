@@ -411,6 +411,11 @@ pub enum BackendCommand {
         position_ms: u32,
     },
     SetVolume(f32),
+    /// Shuffles the playing context. The daemon keeps the flag and reports
+    /// the settled state through [`BackendEvent::PlaybackOptionsChanged`].
+    SetShuffle(bool),
+    /// Sets Spotify's repeat mode; the daemon hears the flag pair.
+    SetRepeat(soloist::RepeatMode),
     Shutdown {
         acknowledged: StdSender<()>,
     },
@@ -442,6 +447,12 @@ pub enum BackendEvent {
         playing: bool,
     },
     PlaybackSettled,
+    /// The daemon reported settled playback modifiers — shuffle state,
+    /// repeat mode, and the actions it permits. The options are merged
+    /// running state; replace what is shown.
+    PlaybackOptionsChanged {
+        options: soloist::PlaybackOptions,
+    },
     QueueEnded,
     LibraryLoaded {
         generation: u64,
@@ -1330,6 +1341,8 @@ impl Worker {
             BackendCommand::Next => self.next_track().await,
             BackendCommand::Previous => self.previous_track().await,
             BackendCommand::Seek(position_ms) => self.seek(position_ms).await,
+            BackendCommand::SetShuffle(enabled) => self.set_shuffle(enabled),
+            BackendCommand::SetRepeat(repeat) => self.set_repeat(repeat),
             BackendCommand::SavePlaybackPosition {
                 spotify_uri,
                 position_ms,
@@ -1769,6 +1782,18 @@ impl Worker {
             let _ = self.events.send(BackendEvent::PlaybackSettled);
         }
         result
+    }
+
+    /// The playback modifiers are daemon state: whatever riddim believes
+    /// until its next options report is a guess, so these only forward.
+    fn set_shuffle(&self, enabled: bool) -> Result<()> {
+        self.connected_player()
+            .map(|player| player.set_shuffle(enabled))
+    }
+
+    fn set_repeat(&self, repeat: soloist::RepeatMode) -> Result<()> {
+        self.connected_player()
+            .map(|player| player.set_repeat(repeat))
     }
 
     async fn next_track(&mut self) -> Result<()> {
@@ -2941,6 +2966,9 @@ fn observe_playback(
                 }
                 PlaybackEvent::EndOfTrack { spotify_uri } => {
                     Some(BackendEvent::EndOfTrack { spotify_uri })
+                }
+                PlaybackEvent::OptionsChanged { options } => {
+                    Some(BackendEvent::PlaybackOptionsChanged { options })
                 }
                 PlaybackEvent::ContextTrack { item } => {
                     // The daemon resolved the context itself; what riddim

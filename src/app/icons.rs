@@ -37,11 +37,14 @@ pub(super) enum RiddimIcon {
     ArrowUpRight,
     Mic,
     Plus,
+    Shuffle,
+    Repeat,
+    RepeatOne,
 }
 
 impl RiddimIcon {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 31] = [
+    pub(super) const ALL: [Self; 34] = [
         Self::Heart,
         Self::HeartFilled,
         Self::Clock,
@@ -73,6 +76,9 @@ impl RiddimIcon {
         Self::ArrowUpRight,
         Self::Mic,
         Self::Plus,
+        Self::Shuffle,
+        Self::Repeat,
+        Self::RepeatOne,
     ];
 
     fn file_name(self) -> &'static str {
@@ -108,6 +114,9 @@ impl RiddimIcon {
             Self::ArrowUpRight => "arrow-up-right",
             Self::Mic => "mic",
             Self::Plus => "plus",
+            Self::Shuffle => "shuffle",
+            Self::Repeat => "repeat",
+            Self::RepeatOne => "repeat-one",
         }
     }
 }

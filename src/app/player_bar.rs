@@ -115,6 +115,60 @@ impl PlayerBar {
             }))
     }
 
+    /// A transport mode toggle (shuffle, repeat). It fills while its mode is
+    /// on; when the daemon does not offer the action it is muted and inert —
+    /// the app's disabled idiom — rather than hidden, so the bar's shape
+    /// never depends on the daemon's restrictions.
+    #[allow(clippy::too_many_arguments)]
+    fn mode_button(
+        &self,
+        palette: RiddimPalette,
+        id: &'static str,
+        glyph: RiddimIcon,
+        label: &'static str,
+        available: bool,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: fn(&mut player::Player, &mut Context<player::Player>),
+    ) -> AnyElement {
+        let color = if available {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        let background = if active && available {
+            palette.selection
+        } else {
+            palette.surface
+        };
+        div()
+            .id(id)
+            .key_context(CONTROL_KEY_CONTEXT)
+            .aria_label(label)
+            .size_10()
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(background))
+            .text_color(rgb(color))
+            .child(components::icon(glyph, tokens::CONTROL_ICON, color))
+            // Disabled stays registered so a click on it is observable doing
+            // nothing; the hover and click affordances are what it lacks.
+            .when(available, |button| {
+                button
+                    .hover(|style| style.bg(rgb(palette.control)))
+                    .active(|style| style.bg(rgb(palette.control_hover)))
+                    .focus_visible(|style| style.border_2().border_color(rgb(palette.focus_ring)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.player.update(cx, on_click);
+                    }))
+            })
+            .test_support()
+            .into_any_element()
+    }
+
     fn navigate_on_click(
         event: page::PageEvent,
         cx: &mut Context<Self>,
@@ -252,6 +306,10 @@ impl PlayerBar {
         let loading = player.loading();
         let position_ms = player.position_ms(cx.background_executor().now());
         let volume = player.volume();
+        let shuffle = player.shuffle();
+        let repeat = player.repeat();
+        let can_shuffle = player.allows("shuffle");
+        let can_repeat = player.allows("repeat");
         let volume_thumb_left = (VOLUME_SLIDER_WIDTH - VOLUME_THUMB_SIZE) * volume;
         let volume_thumb_top = (VOLUME_TRACK_HEIGHT - VOLUME_THUMB_SIZE) / 2.;
         let duration = SharedString::from(now_playing.as_ref().map_or_else(
@@ -325,6 +383,21 @@ impl PlayerBar {
                             .flex()
                             .items_center()
                             .gap_2()
+                            // The mode toggles flank the transport where the
+                            // window has room; the compact strip keeps the
+                            // transport alone.
+                            .when(!compact, |row| {
+                                row.child(self.mode_button(
+                                    palette,
+                                    "shuffle",
+                                    RiddimIcon::Shuffle,
+                                    "Shuffle",
+                                    can_shuffle,
+                                    shuffle,
+                                    cx,
+                                    |player, cx| player.set_shuffle(!player.shuffle(), cx),
+                                ))
+                            })
                             .child(
                                 components::icon_button(palette, "previous", RiddimIcon::SkipBack)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -362,7 +435,23 @@ impl PlayerBar {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.player.update(cx, |player, cx| player.next(cx));
                                     })),
-                            ),
+                            )
+                            .when(!compact, |row| {
+                                row.child(self.mode_button(
+                                    palette,
+                                    "repeat",
+                                    if repeat == soloist::RepeatMode::Track {
+                                        RiddimIcon::RepeatOne
+                                    } else {
+                                        RiddimIcon::Repeat
+                                    },
+                                    "Repeat",
+                                    can_repeat,
+                                    repeat != soloist::RepeatMode::Off,
+                                    cx,
+                                    |player, cx| player.cycle_repeat(cx),
+                                ))
+                            }),
                     )
                     .child(
                         div()
