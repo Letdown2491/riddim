@@ -327,6 +327,19 @@ impl Player {
         self.deliver(BackendCommand::AppendToQueue(track), cx)
     }
 
+    pub(super) fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        self.deliver(BackendCommand::RemoveFromQueue { index }, cx)
+    }
+
+    pub(super) fn move_queue_track(
+        &mut self,
+        index: usize,
+        up: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.deliver(BackendCommand::ReorderQueueTrack { index, up }, cx)
+    }
+
     pub(super) fn start_radio(
         &mut self,
         request_id: u64,

@@ -348,6 +348,16 @@ pub enum BackendCommand {
     },
     PlayNext(Track),
     AppendToQueue(Track),
+    /// Drops the upcoming track at drawer position `index` (0 = next up).
+    RemoveFromQueue {
+        index: usize,
+    },
+    /// Moves the upcoming track at drawer position `index` one slot up or
+    /// down. `up` moves it toward the currently playing track.
+    ReorderQueueTrack {
+        index: usize,
+        up: bool,
+    },
     /// The track started playing, so it belongs in the listening history.
     MarkPlayed(Track),
     /// Preference writes ride the storage worker: the caller updates its
@@ -1241,6 +1251,10 @@ impl Worker {
             }
             BackendCommand::PlayNext(track) => self.play_next(track).await,
             BackendCommand::AppendToQueue(track) => self.append_to_queue(track).await,
+            BackendCommand::RemoveFromQueue { index } => self.remove_from_queue(index).await,
+            BackendCommand::ReorderQueueTrack { index, up } => {
+                self.reorder_queue_track(index, up).await
+            }
             BackendCommand::RestorePlayback {
                 position_ms,
                 playing,
@@ -1616,6 +1630,41 @@ impl Worker {
         let mut updated_tracks = self.queue.tracks.clone();
         updated_tracks.push(track);
         self.replace_queue(updated_tracks, index).await
+    }
+
+    /// Queue-edit indexes from the drawer are relative to what's coming up
+    /// (0 = next up), so they shift by the current track and one.
+    fn drawer_index_to_absolute(&self, index: usize) -> Result<usize> {
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let absolute = current + 1 + index;
+        if absolute >= self.queue.tracks.len() {
+            return Err(anyhow!("Track at position {} is no longer queued", index));
+        }
+        Ok(absolute)
+    }
+
+    async fn remove_from_queue(&mut self, index: usize) -> Result<()> {
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let absolute = self.drawer_index_to_absolute(index)?;
+        let mut updated_tracks = self.queue.tracks.clone();
+        updated_tracks.remove(absolute);
+        self.replace_queue(updated_tracks, current).await
+    }
+
+    async fn reorder_queue_track(&mut self, index: usize, up: bool) -> Result<()> {
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let absolute = self.drawer_index_to_absolute(index)?;
+        if up && absolute == current + 1 {
+            return Err(anyhow!("Track at position {} is already first", index));
+        }
+        if !up && absolute + 1 == self.queue.tracks.len() {
+            return Err(anyhow!("Track at position {} is already last", index));
+        }
+        let mut updated_tracks = self.queue.tracks.clone();
+        let track = updated_tracks.remove(absolute);
+        let target = if up { absolute - 1 } else { absolute + 1 };
+        updated_tracks.insert(target, track);
+        self.replace_queue(updated_tracks, current).await
     }
 
     async fn replace_queue(&mut self, tracks: Vec<Track>, index: usize) -> Result<()> {
