@@ -16,6 +16,15 @@ fn track_reached_end(track: Option<&model::Track>, position_ms: u32) -> bool {
     track.is_none_or(|track| position_ms + END_OF_TRACK_SLACK_MS >= track.duration_ms)
 }
 
+/// Spotify's repeat cycle: off → context → track → off.
+fn next_repeat(repeat: soloist::RepeatMode) -> soloist::RepeatMode {
+    match repeat {
+        soloist::RepeatMode::Off => soloist::RepeatMode::Context,
+        soloist::RepeatMode::Context => soloist::RepeatMode::Track,
+        soloist::RepeatMode::Track => soloist::RepeatMode::Off,
+    }
+}
+
 /// Reported when a playback command could not be delivered to the backend.
 pub(super) struct PlaybackUnavailable;
 
@@ -42,6 +51,10 @@ pub(super) struct Player {
     volume: f32,
     volume_before_mute: f32,
     volume_dragging: bool,
+    /// The playback modifiers as the daemon last reported them — its state,
+    /// which other Connect devices move too, so riddim only ever guesses
+    /// optimistically between reports.
+    options: soloist::PlaybackOptions,
     error: Option<SharedString>,
 }
 
@@ -62,6 +75,7 @@ impl Player {
             volume: 0.72,
             volume_before_mute: 0.72,
             volume_dragging: false,
+            options: soloist::PlaybackOptions::default(),
             error: None,
         }
     }
@@ -110,6 +124,23 @@ impl Player {
 
     pub(super) fn volume_dragging(&self) -> bool {
         self.volume_dragging
+    }
+
+    /// Whether the daemon is shuffling the playing context. Unreported
+    /// means off, the way the button at rest reads.
+    pub(super) fn shuffle(&self) -> bool {
+        self.options.shuffle.unwrap_or(false)
+    }
+
+    /// The daemon's repeat mode. Unreported means off.
+    pub(super) fn repeat(&self) -> soloist::RepeatMode {
+        self.options.repeat.unwrap_or(soloist::RepeatMode::Off)
+    }
+
+    /// Whether the daemon permits a playback action (`shuffle`, `repeat`).
+    /// A daemon that reports no action list permits everything.
+    pub(super) fn allows(&self, action: &str) -> bool {
+        self.options.allows(action)
     }
 
     pub(super) fn error(&self) -> Option<&SharedString> {
@@ -195,6 +226,29 @@ impl Player {
         if self.playing != playing {
             self.toggle(cx);
         }
+    }
+
+    /// Shuffles the playing context. Optimistic like the transport: the
+    /// button flips at once and the daemon's own options report settles it
+    /// (or moves it back, or reports a change another device made).
+    pub(super) fn set_shuffle(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.shuffle() == enabled {
+            return;
+        }
+        if self.deliver(BackendCommand::SetShuffle(enabled), cx) {
+            self.options.shuffle = Some(enabled);
+        }
+        cx.notify();
+    }
+
+    /// Cycles repeat the way Spotify's button does: off → context → track
+    /// → off, optimistic the same way [`Self::set_shuffle`] is.
+    pub(super) fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        let repeat = next_repeat(self.repeat());
+        if self.deliver(BackendCommand::SetRepeat(repeat), cx) {
+            self.options.repeat = Some(repeat);
+        }
+        cx.notify();
     }
 
     pub(super) fn next(&mut self, cx: &mut Context<Self>) {
@@ -440,6 +494,10 @@ impl Player {
                 self.restore = None;
                 cx.notify();
             }
+            BackendEvent::PlaybackOptionsChanged { options } => {
+                self.options = options;
+                cx.notify();
+            }
             BackendEvent::QueueEnded => {
                 self.set_playback(false, cx);
                 self.loading = false;
@@ -604,5 +662,21 @@ mod tests {
     #[test]
     fn without_a_live_track_the_advance_cannot_park() {
         assert!(track_reached_end(None, 0));
+    }
+
+    #[test]
+    fn repeat_cycles_through_spotifys_three_modes() {
+        assert_eq!(
+            next_repeat(soloist::RepeatMode::Off),
+            soloist::RepeatMode::Context
+        );
+        assert_eq!(
+            next_repeat(soloist::RepeatMode::Context),
+            soloist::RepeatMode::Track
+        );
+        assert_eq!(
+            next_repeat(soloist::RepeatMode::Track),
+            soloist::RepeatMode::Off
+        );
     }
 }

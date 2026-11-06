@@ -8,6 +8,7 @@ use crate::app::{
 };
 use crate::backend::{BackendCommand, BackendEvent};
 use crate::model;
+use crate::soloist;
 use crate::storage::ThemePreference;
 use gpui_kit::component::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt};
@@ -675,6 +676,75 @@ fn player_bar_credits_without_references_stay_plain() {
         assert!(window.try_find("player-title").is_none());
         assert!(window.try_find(("player-artist", 0usize)).is_none());
     });
+    fixture.no_commands();
+}
+
+#[test]
+fn the_shuffle_button_toggles_and_the_daemon_settles_it() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| window.click("shuffle", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("shuffle on"),
+        BackendCommand::SetShuffle(true)
+    ));
+    fixture.update(|window, cx| window.click("shuffle", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("shuffle off"),
+        BackendCommand::SetShuffle(false)
+    ));
+    fixture.no_commands();
+}
+
+#[test]
+fn the_repeat_button_cycles_off_context_then_track() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| window.click("repeat", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("repeat context"),
+        BackendCommand::SetRepeat(soloist::RepeatMode::Context)
+    ));
+    fixture.update(|window, cx| window.click("repeat", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("repeat track"),
+        BackendCommand::SetRepeat(soloist::RepeatMode::Track)
+    ));
+    fixture.update(|window, cx| window.click("repeat", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("repeat off"),
+        BackendCommand::SetRepeat(soloist::RepeatMode::Off)
+    ));
+    fixture.no_commands();
+}
+
+#[test]
+fn an_action_the_daemon_does_not_offer_is_inert() {
+    let mut fixture = Fixture::new(false);
+    fixture.player_event(BackendEvent::PlaybackOptionsChanged {
+        options: soloist::PlaybackOptions {
+            shuffle: Some(false),
+            repeat: Some(soloist::RepeatMode::Off),
+            available_actions: vec![
+                "pause".into(),
+                "resume".into(),
+                "repeat".into(),
+                "skip_next".into(),
+                "skip_prev".into(),
+            ],
+        },
+    });
+    // The daemon restricts but does not censor: shuffle stays visible,
+    // muted, and clicking it moves nothing.
+    fixture.update(|window, cx| {
+        assert!(window.try_find("shuffle").is_some());
+        window.click("shuffle", cx);
+    });
+    fixture.no_commands();
+    // Repeat is still offered.
+    fixture.update(|window, cx| window.click("repeat", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("repeat context"),
+        BackendCommand::SetRepeat(soloist::RepeatMode::Context)
+    ));
     fixture.no_commands();
 }
 

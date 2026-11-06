@@ -9,7 +9,7 @@ use std::{
 use crate::{
     backend::{Backend, BackendCommand, BackendEvent, BackendHandle, LibraryReload, Reply},
     lifecycle::{Instance, InstanceLifecycle},
-    model,
+    model, soloist,
     spotify::{self, ClientIdSource, valid_client_id},
     storage::{AppPreferences, Store, ThemePreference},
 };

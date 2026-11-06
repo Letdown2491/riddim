@@ -467,16 +467,40 @@ enum ExpiryOutcome {
 /// `{ "type": "command", "command": … }` envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Play { uri: Option<String> },
+    Play {
+        uri: Option<String>,
+    },
     Pause,
     SkipNext,
     SkipPrev,
-    Seek { position_ms: u32 },
-    SetVolume { volume: u8 },
-    AddToQueue { uri: String },
+    Seek {
+        position_ms: u32,
+    },
+    SetVolume {
+        volume: u8,
+    },
+    /// Shuffled progression within the playing context.
+    SetShuffle {
+        enabled: bool,
+    },
+    /// Repeats the whole context. With [`Command::SetRepeatTrack`] this
+    /// drives Spotify's three-way repeat switch: context off and track off
+    /// is no repeat, context on is context repeat, both on is track repeat.
+    SetRepeatContext {
+        enabled: bool,
+    },
+    /// Repeats the current track (implies the context repeating too).
+    SetRepeatTrack {
+        enabled: bool,
+    },
+    AddToQueue {
+        uri: String,
+    },
     Activate,
     GetState,
-    GetQueue { limit: Option<u32> },
+    GetQueue {
+        limit: Option<u32>,
+    },
 }
 
 impl Command {
@@ -506,6 +530,18 @@ impl Command {
             Self::SetVolume { volume } => {
                 object.insert("command".into(), "set_volume".into());
                 object.insert("volume".into(), (*volume).into());
+            }
+            Self::SetShuffle { enabled } => {
+                object.insert("command".into(), "set_shuffle".into());
+                object.insert("enabled".into(), (*enabled).into());
+            }
+            Self::SetRepeatContext { enabled } => {
+                object.insert("command".into(), "set_repeat_context".into());
+                object.insert("enabled".into(), (*enabled).into());
+            }
+            Self::SetRepeatTrack { enabled } => {
+                object.insert("command".into(), "set_repeat_track".into());
+                object.insert("enabled".into(), (*enabled).into());
             }
             Self::AddToQueue { uri } => {
                 object.insert("command".into(), "add_to_queue".into());
@@ -621,6 +657,105 @@ pub struct PlaybackState {
     pub volume: Option<u8>,
     #[serde(default)]
     pub is_active: bool,
+    #[serde(default)]
+    pub options: Option<PlaybackOptions>,
+}
+
+/// How the daemon repeats a context. Spotify's cycle is off → context →
+/// track, driven by two flags the daemon keeps (see
+/// [`Command::SetRepeatContext`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    Context,
+    Track,
+}
+
+impl RepeatMode {
+    /// The mode a `repeat` field names. Anything else — a mode a newer
+    /// daemon added, say — reads as absent rather than fatal.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "context" => Some(Self::Context),
+            "track" => Some(Self::Track),
+            _ => None,
+        }
+    }
+}
+
+/// The playback modifiers as a daemon report carries them. Parsing is
+/// lenient: a field the report leaves out stays out, and a malformed one
+/// reads as absent, because a newer daemon may say more or less than this
+/// build knows. Absence is the caller's signal to keep whatever it already
+/// believes; an empty action list means the daemon named no restrictions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlaybackOptions {
+    pub shuffle: Option<bool>,
+    pub repeat: Option<RepeatMode>,
+    /// The actions the daemon currently permits (`shuffle`, `repeat`,
+    /// `skip_next`, …). Empty: the daemon said nothing, so nothing is
+    /// restricted.
+    pub available_actions: Vec<String>,
+}
+
+impl PlaybackOptions {
+    /// Extracts the fields this build knows from a raw payload. Total:
+    /// malformed or unknown content leaves the corresponding field out
+    /// instead of failing the whole report.
+    pub fn parse(value: serde_json::Value) -> Self {
+        let mut options = Self::default();
+        if let Some(shuffle) = value.get("shuffle").and_then(serde_json::Value::as_bool) {
+            options.shuffle = Some(shuffle);
+        }
+        if let Some(repeat) = value
+            .get("repeat")
+            .and_then(serde_json::Value::as_str)
+            .and_then(RepeatMode::parse)
+        {
+            options.repeat = Some(repeat);
+        }
+        if let Some(actions) = value
+            .get("available_actions")
+            .and_then(serde_json::Value::as_array)
+        {
+            options.available_actions = actions
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        options
+    }
+
+    /// Folds a report onto the running state: what it names replaces what
+    /// is believed, what it leaves out changes nothing.
+    pub fn merge(&mut self, other: Self) {
+        if other.shuffle.is_some() {
+            self.shuffle = other.shuffle;
+        }
+        if other.repeat.is_some() {
+            self.repeat = other.repeat;
+        }
+        if !other.available_actions.is_empty() {
+            self.available_actions = other.available_actions;
+        }
+    }
+
+    /// Whether the daemon permits `action`. A daemon that reports no
+    /// action list permits everything.
+    pub fn allows(&self, action: &str) -> bool {
+        self.available_actions.is_empty() || self.available_actions.iter().any(|a| a == action)
+    }
+}
+
+// PlaybackOptions parses raw payloads the same lenient way `parse_event`
+// does, so its deserialization is the parse; a struct derive would reject
+// the unknown shapes the parse is built to absorb.
+impl<'de> Deserialize<'de> for PlaybackOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::parse(serde_json::Value::deserialize(deserializer)?))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -657,7 +792,7 @@ pub enum Event {
         context: Entity,
     },
     OptionsChanged {
-        options: serde_json::Value,
+        options: PlaybackOptions,
     },
     PositionSync {
         position: Position,
@@ -709,7 +844,11 @@ fn parse_event(text: &str) -> Option<Event> {
                 .ok()?,
         },
         "options_changed" => Event::OptionsChanged {
-            options: value.get("options").cloned().unwrap_or_default(),
+            options: value
+                .get("options")
+                .map_or_else(PlaybackOptions::default, |options| {
+                    PlaybackOptions::parse(options.clone())
+                }),
         },
         "position_sync" => Event::PositionSync {
             position: serde_json::from_value(value.get("position").cloned().unwrap_or_default())
@@ -1063,6 +1202,18 @@ mod tests {
             r#"{"type":"command","command":"set_volume","volume":42}"#
         );
         assert_eq!(
+            Command::SetShuffle { enabled: true }.to_message(),
+            r#"{"type":"command","command":"set_shuffle","enabled":true}"#
+        );
+        assert_eq!(
+            Command::SetRepeatContext { enabled: true }.to_message(),
+            r#"{"type":"command","command":"set_repeat_context","enabled":true}"#
+        );
+        assert_eq!(
+            Command::SetRepeatTrack { enabled: false }.to_message(),
+            r#"{"type":"command","command":"set_repeat_track","enabled":false}"#
+        );
+        assert_eq!(
             Command::GetQueue { limit: Some(10) }.to_message(),
             r#"{"type":"command","command":"get_queue","limit":10}"#
         );
@@ -1107,6 +1258,45 @@ mod tests {
             Some(210000)
         );
         assert_eq!(state.volume, Some(65));
+        assert_eq!(
+            state.options,
+            Some(PlaybackOptions {
+                shuffle: Some(false),
+                repeat: Some(RepeatMode::Off),
+                available_actions: Vec::new(),
+            })
+        );
+
+        let options = parse_event(
+            r#"{"type":"options_changed","options":{"shuffle":true,"repeat":"track",
+                "available_actions":["pause","resume","shuffle","repeat","skip_next"]}}"#,
+        )
+        .unwrap();
+        let Event::OptionsChanged { options } = options else {
+            panic!("expected options changed");
+        };
+        assert_eq!(options.shuffle, Some(true));
+        assert_eq!(options.repeat, Some(RepeatMode::Track));
+        assert!(options.allows("shuffle"));
+        assert!(options.allows("repeat"));
+        // An action list the daemon did send restricts: anything missing is
+        // not permitted.
+        assert!(!options.allows("skip_prev"));
+
+        // Lenient by design: fields the daemon leaves out stay out, unknown
+        // repeat strings read as absent, and a missing options object reads
+        // as no report at all.
+        let partial =
+            parse_event(r#"{"type":"options_changed","options":{"repeat":"wandering"}}"#).unwrap();
+        let Event::OptionsChanged { options } = partial else {
+            panic!("expected options changed");
+        };
+        assert_eq!(options, PlaybackOptions::default());
+        let bare = parse_event(r#"{"type":"options_changed"}"#).unwrap();
+        let Event::OptionsChanged { options } = bare else {
+            panic!("expected options changed");
+        };
+        assert_eq!(options, PlaybackOptions::default());
 
         let position = parse_event(
             r#"{"type":"position_sync","position":{"position_ms":45000,"timestamp_ms":1747654321000,"speed":1.0}}"#,

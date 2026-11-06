@@ -46,6 +46,10 @@ pub(crate) enum PlaybackCommand {
         position_ms: u32,
     },
     SetVolume(f32),
+    /// Shuffled progression within the playing context.
+    SetShuffle(bool),
+    /// Repeats per Spotify's cycle; the daemon hears the flag pair.
+    SetRepeat(soloist::RepeatMode),
     Stop,
 }
 
@@ -67,6 +71,13 @@ pub enum PlaybackEvent {
     /// The engine stopped playing `spotify_uri`.
     EndOfTrack {
         spotify_uri: String,
+    },
+    /// The daemon reported new playback modifiers — its own change, another
+    /// Connect device's, or the answer to a shuffle/repeat command. The
+    /// options are the merged running state, so the receiver can replace
+    /// what it shows wholesale.
+    OptionsChanged {
+        options: soloist::PlaybackOptions,
     },
     PositionChanged {
         spotify_uri: String,
@@ -187,6 +198,14 @@ impl Playback {
         let _ = self.commands.send(PlaybackCommand::SetVolume(volume));
     }
 
+    pub fn set_shuffle(&self, enabled: bool) {
+        let _ = self.commands.send(PlaybackCommand::SetShuffle(enabled));
+    }
+
+    pub fn set_repeat(&self, repeat: soloist::RepeatMode) {
+        let _ = self.commands.send(PlaybackCommand::SetRepeat(repeat));
+    }
+
     pub fn stop(&self) {
         let _ = self.commands.send(PlaybackCommand::Stop);
     }
@@ -219,6 +238,9 @@ async fn controller(
     // notifications riddim would answer by loading its own next track.
     let mut context_driven = false;
     let mut status = soloist::PlaybackStatus::Idle;
+    // The running playback modifiers, merged from every report the daemon
+    // sends (`playback_state`'s options object and options events alike).
+    let mut options = soloist::PlaybackOptions::default();
     // The last known position anchor, for interpolating between syncs.
     let mut anchor: Option<PositionAnchor> = None;
     let mut position_tick = tokio::time::interval(Duration::from_millis(500));
@@ -268,6 +290,21 @@ async fn controller(
                     PlaybackCommand::SetVolume(volume) => client.command(soloist::Command::SetVolume {
                         volume: (volume.clamp(0., 1.) * 100.).round() as u8,
                     }),
+                    PlaybackCommand::SetShuffle(enabled) => {
+                        client.command(soloist::Command::SetShuffle { enabled });
+                    }
+                    // The daemon keeps repeat as two flags; a mode switch sets
+                    // the pair. Sending both in order is Spotify's own
+                    // three-way switch: off → context, track → both.
+                    PlaybackCommand::SetRepeat(repeat) => {
+                        let (context, track) = match repeat {
+                            soloist::RepeatMode::Off => (false, false),
+                            soloist::RepeatMode::Context => (true, false),
+                            soloist::RepeatMode::Track => (true, true),
+                        };
+                        client.command(soloist::Command::SetRepeatContext { enabled: context });
+                        client.command(soloist::Command::SetRepeatTrack { enabled: track });
+                    }
                     // The WebSocket API cannot clear the queue; pausing is the
                     // closest stop, and riddim loads the next track explicitly.
                     PlaybackCommand::Stop => client.command(soloist::Command::Pause),
@@ -278,6 +315,15 @@ async fn controller(
                 match event {
                     soloist::Event::AuthState { .. } => {}
                     soloist::Event::PlaybackState(state) => {
+                        if let Some(incoming) = state.options {
+                            options.merge(incoming);
+                            emit(
+                                &playback_events,
+                                PlaybackEvent::OptionsChanged {
+                                    options: options.clone(),
+                                },
+                            );
+                        }
                         if let Some(position) = state.position {
                             anchor = Some(PositionAnchor::from(position));
                         }
@@ -388,14 +434,23 @@ async fn controller(
                         }
                     }
                     // riddim's own volume watch is the source of truth, and
-                    // queue/context/options changes drive nothing in the app
-                    // yet; command results are advisory, errors are logged.
+                    // queue/context changes drive nothing in the app yet;
+                    // command results are advisory, errors are logged. The
+                    // options events carry the shuffle/repeat state.
                     soloist::Event::VolumeChanged { .. }
                     | soloist::Event::DeviceChanged { .. }
                     | soloist::Event::ContextChanged { .. }
-                    | soloist::Event::OptionsChanged { .. }
                     | soloist::Event::QueueChanged { .. }
                     | soloist::Event::CommandResult { .. } => {}
+                    soloist::Event::OptionsChanged { options: incoming } => {
+                        options.merge(incoming);
+                        emit(
+                            &playback_events,
+                            PlaybackEvent::OptionsChanged {
+                                options: options.clone(),
+                            },
+                        );
+                    }
                     soloist::Event::Error { message } => log::warn!("soloist: {message}"),
                 }
             }

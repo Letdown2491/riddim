@@ -1,4 +1,5 @@
 use super::*;
+use crate::soloist;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent};
 use std::borrow::Cow;
@@ -28,6 +29,10 @@ enum Scene {
     UnfollowedPlaylist,
     /// The same, followed — the pill reads "Following" and fills.
     FollowedPlaylist,
+    /// Shuffle on and track repeat running in the transport.
+    TransportModes,
+    /// The daemon restricting actions: the mode toggles muted, not hidden.
+    LimitedTransport,
 }
 
 fn scenes() -> Vec<(&'static str, Scene)> {
@@ -92,6 +97,8 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         ("playlist-details", Scene::PlaylistDetails),
         ("unfollowed-playlist", Scene::UnfollowedPlaylist),
         ("followed-playlist", Scene::FollowedPlaylist),
+        ("transport-modes", Scene::TransportModes),
+        ("limited-transport", Scene::LimitedTransport),
     ]
 }
 
@@ -213,6 +220,35 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
                     workspace.playlist.update(cx, |page, cx| {
                         page.plant_tracks_for_test(
                             vec![track(0), track(1), track(2), track(3)],
+                            cx,
+                        );
+                    });
+                }
+                Scene::TransportModes | Scene::LimitedTransport => {
+                    // Playback modifiers as the daemon reports them: the
+                    // first scene runs shuffled with track repeat; the
+                    // second restricts the actions, muting both toggles.
+                    let options = if matches!(scene, Scene::TransportModes) {
+                        soloist::PlaybackOptions {
+                            shuffle: Some(true),
+                            repeat: Some(soloist::RepeatMode::Track),
+                            available_actions: Vec::new(),
+                        }
+                    } else {
+                        soloist::PlaybackOptions {
+                            shuffle: Some(false),
+                            repeat: Some(soloist::RepeatMode::Off),
+                            available_actions: vec![
+                                "pause".into(),
+                                "resume".into(),
+                                "skip_next".into(),
+                                "skip_prev".into(),
+                            ],
+                        }
+                    };
+                    services::AppServices::player(cx).update(cx, |player, cx| {
+                        player.handle_backend_event(
+                            BackendEvent::PlaybackOptionsChanged { options },
                             cx,
                         );
                     });

@@ -67,6 +67,7 @@ impl Workspace {
                 | BackendEvent::PlaybackReconnected
                 | BackendEvent::PlaybackRestored { .. }
                 | BackendEvent::PlaybackSettled
+                | BackendEvent::PlaybackOptionsChanged { .. }
                 | BackendEvent::QueueEnded
                 | BackendEvent::Playing { .. }
                 | BackendEvent::Loading { .. }
