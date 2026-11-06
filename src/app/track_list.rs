@@ -21,6 +21,10 @@ pub(super) struct TrackList {
     row_assets: Vec<track_row::RowAssets>,
     /// Album already on screen, whose "Go to album" entry would go nowhere.
     current_album_id: Option<String>,
+    /// The playlist the list is showing tracks of, when the signed-in user
+    /// may edit it. Set by the playlist page, it adds the row's playlist
+    /// entries — move and remove — to the action menu.
+    edit_playlist: Option<String>,
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
 }
@@ -35,6 +39,7 @@ impl TrackList {
             menu_open: None,
             row_assets: Vec::new(),
             current_album_id: None,
+            edit_playlist: None,
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
         }
@@ -79,6 +84,16 @@ impl TrackList {
     ) {
         if self.current_album_id != source_id {
             self.current_album_id = source_id;
+            cx.notify();
+        }
+    }
+
+    /// Lets the row menu edit `source_id`'s playlist while it is showing,
+    /// or takes the entries away when the page's playlist is not editable.
+    pub(super) fn set_edit_playlist(&mut self, source_id: Option<String>, cx: &mut Context<Self>) {
+        if self.edit_playlist != source_id {
+            self.edit_playlist = source_id;
+            self.menu_open = None;
             cx.notify();
         }
     }
@@ -283,6 +298,80 @@ impl TrackList {
                     cx.notify();
                 })),
             )
+            .when(self.edit_playlist.is_some(), |menu| {
+                // The row's place in its playlist, so the entries can move
+                // and remove it: edged rows lose their move entry, and
+                // local files (no Spotify uri) cannot leave by themselves.
+                let removable = track.spotify_uri.is_some();
+                let last_index = self.tracks.len().saturating_sub(1);
+                menu.child(separator())
+                    .child(
+                        if index > 0 {
+                            components::text_menu_item(
+                                palette,
+                                ("track-menu-move-up", index),
+                                "Move up",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.menu_open = None;
+                                    cx.emit(PageEvent::MovePlaylistTrack { index, up: true });
+                                },
+                            ))
+                        } else {
+                            components::disabled_text_menu_item(
+                                palette,
+                                ("track-menu-move-up", index),
+                                "Move up",
+                            )
+                        }
+                        .test_support(),
+                    )
+                    .child(
+                        if index < last_index {
+                            components::text_menu_item(
+                                palette,
+                                ("track-menu-move-down", index),
+                                "Move down",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.menu_open = None;
+                                    cx.emit(PageEvent::MovePlaylistTrack { index, up: false });
+                                },
+                            ))
+                        } else {
+                            components::disabled_text_menu_item(
+                                palette,
+                                ("track-menu-move-down", index),
+                                "Move down",
+                            )
+                        }
+                        .test_support(),
+                    )
+                    .child(
+                        if removable {
+                            components::text_menu_item(
+                                palette,
+                                ("track-menu-remove", index),
+                                "Remove from this playlist",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.menu_open = None;
+                                    cx.emit(PageEvent::RemoveFromPlaylist(index));
+                                },
+                            ))
+                        } else {
+                            components::disabled_text_menu_item(
+                                palette,
+                                ("track-menu-remove", index),
+                                "Remove from this playlist",
+                            )
+                        }
+                        .test_support(),
+                    )
+            })
     }
 }
 

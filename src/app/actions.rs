@@ -287,6 +287,16 @@ impl Workspace {
                     picker.open_for_track(track.clone(), window, cx)
                 });
             }
+            page::PageEvent::EditPlaylistDetails(playlist) => {
+                self.close_account_menu(cx);
+                self.close_queue(cx);
+                self.picker.update(cx, |picker, cx| {
+                    picker.open_for_details(playlist.clone(), window, cx)
+                });
+            }
+            // The playlist page answers these itself — they need its
+            // selection and track copy — and only bubbles failures up.
+            page::PageEvent::RemoveFromPlaylist(_) | page::PageEvent::MovePlaylistTrack { .. } => {}
         }
         cx.notify();
     }

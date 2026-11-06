@@ -123,6 +123,12 @@ pub struct Playlist {
     pub provider: Provider,
     pub source_id: String,
     pub name: SharedString,
+    /// The playlist's description, when the API handed one over. The cheap
+    /// library walk gets none; the full playlist fetched for the details
+    /// editor does. Cached-library JSON written before the field existed
+    /// parses as `None`.
+    #[serde(default)]
+    pub description: Option<String>,
     pub owner: SharedString,
     /// The owner's Spotify user id, when the API hands it over. The
     /// display name is not identifying; this is what answers "can the
@@ -220,6 +226,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(playlist.owner_id, None);
+        assert_eq!(playlist.description, None);
         // And a fresh playlist round-trips the id through the cache JSON.
         let owned = Playlist {
             owner_id: Some("user-1".to_owned()),

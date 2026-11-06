@@ -312,6 +312,10 @@ pub enum BackendCommand {
         playlist: Playlist,
         respond: Reply<Vec<Track>>,
     },
+    LoadPlaylistDetails {
+        source_id: String,
+        respond: Reply<Playlist>,
+    },
     LoadArtist {
         source_id: String,
         respond: Reply<ArtistDetails>,
@@ -1191,6 +1195,11 @@ impl Worker {
             BackendCommand::LoadPlaylist { playlist, respond } => {
                 self.catalog
                     .playlist(self.spotify.clone(), playlist, respond);
+                Ok(())
+            }
+            BackendCommand::LoadPlaylistDetails { source_id, respond } => {
+                self.catalog
+                    .playlist_details(self.spotify.clone(), source_id, respond);
                 Ok(())
             }
             BackendCommand::LoadArtist { source_id, respond } => {
@@ -2381,6 +2390,7 @@ struct CatalogFetches {
     reload: Option<tokio::task::JoinHandle<()>>,
     search: Option<tokio::task::JoinHandle<()>>,
     playlist: Option<tokio::task::JoinHandle<()>>,
+    playlist_details: Option<tokio::task::JoinHandle<()>>,
     artist: Option<tokio::task::JoinHandle<()>>,
     album: Option<tokio::task::JoinHandle<()>>,
     shows: Option<tokio::task::JoinHandle<()>>,
@@ -2448,6 +2458,15 @@ impl CatalogFetches {
         );
     }
 
+    fn playlist_details(&mut self, spotify: Spotify, source_id: String, respond: Reply<Playlist>) {
+        Self::start(
+            &mut self.playlist_details,
+            respond,
+            "Spotify playlist details request",
+            async move { spotify.playlist_details(&source_id).await },
+        );
+    }
+
     fn artist(&mut self, spotify: Spotify, source_id: String, respond: Reply<ArtistDetails>) {
         Self::start(
             &mut self.artist,
@@ -2502,6 +2521,7 @@ impl CatalogFetches {
         abort_task(&mut self.reload);
         abort_task(&mut self.search);
         abort_task(&mut self.playlist);
+        abort_task(&mut self.playlist_details);
         abort_task(&mut self.artist);
         abort_task(&mut self.album);
         // The next account's library must not compare equal to this one's.

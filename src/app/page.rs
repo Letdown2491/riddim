@@ -17,6 +17,17 @@ pub(super) enum PageEvent {
     /// Opens the add-to-playlist picker over the whole workspace; the
     /// choice of destination happens there, not in the page.
     AddToPlaylist(model::Track),
+    /// Edits the playlist the page is showing: the row at `index` leaves
+    /// it, or moves one place. The page sends the write and applies the
+    /// result to its own copy of the tracks.
+    RemoveFromPlaylist(usize),
+    MovePlaylistTrack {
+        index: usize,
+        up: bool,
+    },
+    /// Opens the picker over the playlist's details — its name and
+    /// description, prefetched so saving never clobbers the description.
+    EditPlaylistDetails(model::Playlist),
 }
 
 /// Re-emits every event a nested page part raises, unchanged.
