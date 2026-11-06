@@ -24,6 +24,10 @@ enum Scene {
     OwnedPlaylist,
     /// The details editor over that page.
     PlaylistDetails,
+    /// A playlist the user does not own, unfollowed.
+    UnfollowedPlaylist,
+    /// The same, followed — the pill reads "Following" and fills.
+    FollowedPlaylist,
 }
 
 fn scenes() -> Vec<(&'static str, Scene)> {
@@ -86,6 +90,8 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         ("playlist-picker", Scene::Picker),
         ("owned-playlist", Scene::OwnedPlaylist),
         ("playlist-details", Scene::PlaylistDetails),
+        ("unfollowed-playlist", Scene::UnfollowedPlaylist),
+        ("followed-playlist", Scene::FollowedPlaylist),
     ]
 }
 
@@ -176,6 +182,33 @@ fn capture(scene: Scene, theme: ThemePreference, width: f32) -> image::RgbaImage
                     let mut owned = owned_playlist(0, "Road trip");
                     owned.track_count = 4;
                     workspace.load_playlist(owned, cx);
+                    workspace.open_playlist(Route::Playlists, cx);
+                    workspace.playlist.update(cx, |page, cx| {
+                        page.plant_tracks_for_test(
+                            vec![track(0), track(1), track(2), track(3)],
+                            cx,
+                        );
+                    });
+                }
+                Scene::UnfollowedPlaylist | Scene::FollowedPlaylist => {
+                    // A playlist the user does not own, in both follow
+                    // states. Following is the library walk carrying it.
+                    let mut list = playlist(0, "Road trip");
+                    list.track_count = 4;
+                    if matches!(scene, Scene::FollowedPlaylist) {
+                        services::AppServices::library(cx).update(cx, |library, cx| {
+                            library.handle_backend_event(
+                                BackendEvent::LibraryLoaded {
+                                    generation: 0,
+                                    liked_tracks: vec![track(0), track(1), track(1), track(2)],
+                                    playlists: vec![list.clone()],
+                                },
+                                0,
+                                cx,
+                            );
+                        });
+                    }
+                    workspace.load_playlist(list, cx);
                     workspace.open_playlist(Route::Playlists, cx);
                     workspace.playlist.update(cx, |page, cx| {
                         page.plant_tracks_for_test(

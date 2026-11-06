@@ -1345,6 +1345,61 @@ fn a_playlist_the_user_does_not_own_offers_no_edit_entries() {
 }
 
 #[test]
+fn a_playlist_the_user_does_not_own_offers_a_follow_toggle() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.open_playlist_page(playlist(0, "Someone else's"), &[track(0), track(1)]);
+    fixture.update(|window, cx| window.click("playlist-follow", cx));
+    match fixture.backend.commands.try_recv().expect("follow command") {
+        BackendCommand::SetPlaylistFollowed {
+            source_id,
+            followed,
+            ..
+        } => {
+            assert_eq!(source_id, "list-0");
+            assert!(followed);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+}
+
+#[test]
+fn a_followed_playlist_unfollows_from_its_page() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.seed_playlists(&[playlist(0, "Road trip")]);
+    fixture.open_playlist_page(playlist(0, "Road trip"), &[track(0), track(1)]);
+    fixture.update(|window, cx| window.click("playlist-follow", cx));
+    match fixture
+        .backend
+        .commands
+        .try_recv()
+        .expect("unfollow command")
+    {
+        BackendCommand::SetPlaylistFollowed {
+            source_id,
+            followed,
+            ..
+        } => {
+            assert_eq!(source_id, "list-0");
+            assert!(!followed);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.no_commands();
+}
+
+#[test]
+fn an_owned_playlist_offers_no_follow_toggle() {
+    let mut fixture = Fixture::new(false);
+    fixture.sign_in_profile();
+    fixture.open_playlist_page(owned_playlist(0, "Road trip"), &[track(0)]);
+    fixture.update(|window, _| assert!(window.try_find("playlist-follow").is_none()));
+    fixture.no_commands();
+}
+
+#[test]
 fn edit_details_prefills_the_name_and_saves_it_back() {
     let mut fixture = Fixture::new(false);
     fixture.sign_in_profile();
