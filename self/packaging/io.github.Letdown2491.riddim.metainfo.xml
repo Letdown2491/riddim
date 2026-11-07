@@ -49,6 +49,16 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.2.0" date="2026-11-06">
+      <description>
+        <p>Playback and library grew real controls: a queue drawer that
+        removes, reorders, and scrolls to what you just queued; shuffle
+        and repeat; editing owned playlists (rename, remove, reorder) and
+        following new ones. Row menu buttons reveal under keyboard focus,
+        Escape peels overlays back one at a time, and queueing from a row
+        menu confirms with a notice.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-10-24">
       <description>
         <p>Fixed the launcher and catalog icon rendering on an opaque
