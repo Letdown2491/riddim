@@ -75,6 +75,7 @@ impl Workspace {
                 | BackendEvent::EndOfTrack { .. }
                 | BackendEvent::PositionChanged { .. }
                 | BackendEvent::PlaybackSnapshotLoaded { .. }
+                | BackendEvent::TrackLiked { .. }
                 | BackendEvent::PlaybackContext { .. }
                 | BackendEvent::PlaybackFailed(_) => {}
             }

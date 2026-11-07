@@ -679,6 +679,25 @@ impl Spotify {
         .await
     }
 
+    /// Saves or unsaves a track in the user's Liked Songs (me/tracks).
+    pub async fn set_track_liked(&self, uri: &str, liked: bool) -> Result<()> {
+        let track_id = TrackId::from_uri(uri)?;
+        self.gated(async move {
+            let result = if liked {
+                self.client.current_user_saved_tracks_add([track_id]).await
+            } else {
+                self.client
+                    .current_user_saved_tracks_delete([track_id])
+                    .await
+            };
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(write_error(error).await),
+            }
+        })
+        .await
+    }
+
     /// Appends tracks to the end of a playlist. Spotify caps a single add
     /// at 100 URIs, so a larger request chunks into calls (a fresh 429
     /// between chunks trips the same gate as any other request).

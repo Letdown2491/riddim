@@ -9,6 +9,9 @@ const COLUMN_GUTTER: Rems = Rems(1.);
 const INDEX_COLUMN_WIDTH: Rems = Rems(2.75);
 const TIME_COLUMN_WIDTH: Rems = Rems(3.75);
 const ACTIONS_COLUMN_WIDTH: Rems = Rems(2.25);
+/// The Liked Songs heart, slimmer than the actions column: it is a
+/// single icon with no menu behind it.
+const LIKE_COLUMN_WIDTH: Rems = Rems(1.75);
 /// How far the actions menu drops below its trigger, and the room it keeps
 /// from the window edges.
 const ACTIONS_MENU_OFFSET: Rems = Rems(0.25);
@@ -42,6 +45,7 @@ pub(super) fn track_list_header(palette: RiddimPalette, compact: bool) -> Div {
                 .pr_2()
                 .child("Time"),
         )
+        .child(div().w(LIKE_COLUMN_WIDTH).flex_none())
         .child(div().w(ACTIONS_COLUMN_WIDTH).flex_none())
 }
 
@@ -87,8 +91,12 @@ pub(super) struct TrackRow {
     menu_open: bool,
     /// Rendered beside the actions button while the menu is open.
     menu: Option<AnyElement>,
+    /// The track's Liked Songs membership, when the row can have a heart
+    /// at all (Spotify tracks only). `None` leaves the column empty.
+    liked: Option<bool>,
     on_play: Option<RowCallback>,
     on_toggle_menu: Option<RowCallback>,
+    on_toggle_like: Option<RowCallback>,
 }
 
 impl TrackRow {
@@ -109,8 +117,10 @@ impl TrackRow {
             current: false,
             menu_open: false,
             menu: None,
+            liked: None,
             on_play: None,
             on_toggle_menu: None,
+            on_toggle_like: None,
         }
     }
 
@@ -132,6 +142,12 @@ impl TrackRow {
         self
     }
 
+    /// States the row's Liked Songs membership; `None` renders no heart.
+    pub(super) fn liked(mut self, liked: Option<bool>) -> Self {
+        self.liked = liked;
+        self
+    }
+
     pub(super) fn on_play(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -145,6 +161,14 @@ impl TrackRow {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_toggle_menu = Some(Box::new(handler));
+        self
+    }
+
+    pub(super) fn on_toggle_like(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle_like = Some(Box::new(handler));
         self
     }
 }
@@ -241,6 +265,49 @@ impl RenderOnce for TrackRow {
                     .text_color(rgb(palette.text_muted))
                     .child(format_duration(track.duration_ms)),
             )
+            .when_some(self.liked, |row, liked| {
+                row.child(
+                    div()
+                        .w(LIKE_COLUMN_WIDTH)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            components::button(palette, ("track-like", index))
+                                .test_support()
+                                .rounded_full()
+                                .hover(|style| style.bg(rgb(palette.control)))
+                                .active(|style| style.bg(rgb(palette.control_hover)))
+                                .when(!liked, |button| {
+                                    // An unliked heart reveals itself the way
+                                    // the actions button does: hidden, then
+                                    // brought out by the row's hover or the
+                                    // keyboard's focus, so quiet rows stay
+                                    // quiet.
+                                    button
+                                        .opacity(0.)
+                                        .group_hover(row_group.clone(), |style| style.opacity(1.))
+                                        .focus_visible(|style| style.opacity(1.))
+                                })
+                                .child(components::icon(
+                                    if liked {
+                                        RiddimIcon::HeartFilled
+                                    } else {
+                                        RiddimIcon::Heart
+                                    },
+                                    tokens::CONTROL_ICON,
+                                    palette.text_primary,
+                                ))
+                                .when_some(self.on_toggle_like, |button, handler| {
+                                    button.on_click(move |event, window, cx| {
+                                        cx.stop_propagation();
+                                        handler(event, window, cx);
+                                    })
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .relative()

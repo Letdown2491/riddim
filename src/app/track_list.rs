@@ -27,12 +27,17 @@ pub(super) struct TrackList {
     edit_playlist: Option<String>,
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
+    /// Watched so a Liked Songs toggle re-renders every heart on screen.
+    library: Entity<library::Library>,
+    _library_watcher: Subscription,
 }
 
 impl EventEmitter<PageEvent> for TrackList {}
 
 impl TrackList {
-    pub(super) fn new(cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let library = services::AppServices::library(cx);
+        let _library_watcher = cx.observe(&library, |_, _, cx| cx.notify());
         Self {
             id: None,
             tracks: Arc::default(),
@@ -42,6 +47,8 @@ impl TrackList {
             edit_playlist: None,
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
+            library,
+            _library_watcher,
         }
     }
 
@@ -120,6 +127,10 @@ impl TrackList {
             .then(|| self.action_menu(track, index, is_current_track, cx))
             .map(IntoElement::into_any_element);
         let assets = self.row_assets.get(index).cloned().unwrap_or_default();
+        let liked = (track.provider == model::Provider::Spotify)
+            .then(|| self.library.read(cx).is_track_liked(track));
+        let liked_now = liked;
+        let track_for_like = track.clone();
         track_row::TrackRow::new(
             index,
             self.tracks.clone(),
@@ -130,7 +141,17 @@ impl TrackList {
         .compact(compact)
         .current(is_current_track)
         .menu(menu_open, menu)
+        .liked(liked)
         .on_play(cx.listener(move |this, _, _, cx| this.play_from(index, cx)))
+        .on_toggle_like(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            let Some(liked) = liked_now else {
+                return;
+            };
+            this.library.update(cx, |library, cx| {
+                library.set_track_liked(track_for_like.clone(), !liked, cx)
+            });
+        }))
         .on_toggle_menu(cx.listener(move |this, _, _, cx| {
             this.menu_open = if menu_open {
                 None
