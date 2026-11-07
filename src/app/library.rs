@@ -165,6 +165,51 @@ impl Library {
             .send(BackendCommand::SetPlaylistPinned { playlist, pinned })
     }
 
+    /// Whether the account has the track in its Liked Songs.
+    pub(super) fn is_track_liked(&self, track: &model::Track) -> bool {
+        self.liked_tracks
+            .iter()
+            .any(|liked| liked.provider == track.provider && liked.source_id == track.source_id)
+    }
+
+    /// Toggles a track's Liked Songs membership. The heart answers
+    /// immediately; the write's settled event (`TrackLiked`) re-applies or
+    /// reverts, so this stays the truth between clicks.
+    pub(super) fn set_track_liked(
+        &mut self,
+        track: model::Track,
+        liked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if liked == self.is_track_liked(&track) {
+            return;
+        }
+        self.apply_track_liked(track.clone(), liked);
+        cx.notify();
+        self.backend
+            .send(BackendCommand::SetTrackLiked { track, liked });
+    }
+
+    fn apply_track_liked(&mut self, track: model::Track, liked: bool) {
+        if liked == self.is_track_liked(&track) {
+            return;
+        }
+        if liked {
+            // Spotify orders me/tracks most-recent-first.
+            let mut updated = vec![track];
+            updated.extend(self.liked_tracks.iter().cloned());
+            self.liked_tracks = updated.into();
+        } else {
+            let source_id = track.source_id;
+            self.liked_tracks = self
+                .liked_tracks
+                .iter()
+                .filter(|liked| liked.source_id != source_id)
+                .cloned()
+                .collect();
+        }
+    }
+
     /// Forgets the account's catalog. Locally-owned state stays: it is not tied
     /// to the Spotify account and the backend re-sends it regardless.
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
@@ -232,6 +277,9 @@ impl Library {
                 self.recently_played = recently_played.into();
                 self.local_loaded = true;
                 cx.emit(LibraryLoaded);
+            }
+            BackendEvent::TrackLiked { track, liked } => {
+                self.apply_track_liked(track, liked);
             }
             event => return Some(event),
         }

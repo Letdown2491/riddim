@@ -177,6 +177,18 @@ impl BlockingStore {
         self.call(|store| store.clear_library_cache()).await
     }
 
+    async fn replace_library_cache(
+        &self,
+        liked_tracks: Vec<Track>,
+        playlists: Vec<Playlist>,
+        fingerprint: Option<LibraryFingerprint>,
+    ) -> Result<()> {
+        self.call(move |store| {
+            store.replace_library_cache(&liked_tracks, &playlists, fingerprint.as_ref())
+        })
+        .await
+    }
+
     async fn replace_library_cache_if_current(
         &self,
         liked_tracks: Vec<Track>,
@@ -374,6 +386,13 @@ pub enum BackendCommand {
     /// Persists the mixer volume the listener set, so a restart comes back
     /// at the same level.
     SetVolumePreference(f32),
+    /// Saves or unsaves a track in the account's Liked Songs. The track
+    /// rides along so the worker can add it to the cached library on a
+    /// like (an unlike only needs the id).
+    SetTrackLiked {
+        track: Track,
+        liked: bool,
+    },
     RestorePlayback {
         position_ms: u32,
         playing: bool,
@@ -442,6 +461,13 @@ pub enum BackendCommand {
 #[derive(Debug)]
 pub enum BackendEvent {
     SetupRequired,
+    /// A Liked Songs write settled: `liked` is the state the library should
+    /// now hold for the track — the requested one on success, the previous
+    /// one on failure, so an optimistic heart reverts.
+    TrackLiked {
+        track: Track,
+        liked: bool,
+    },
     SpotifyConfigured {
         generation: u64,
         client_id: String,
@@ -1446,6 +1472,10 @@ impl Worker {
             BackendCommand::SetVolumePreference(volume) => {
                 self.store.set_volume_preference(volume).await
             }
+            BackendCommand::SetTrackLiked { track, liked } => {
+                self.set_track_liked(track, liked).await;
+                Ok(())
+            }
             BackendCommand::Next => self.next_track().await,
             BackendCommand::Previous => self.previous_track().await,
             BackendCommand::Seek(position_ms) => self.seek(position_ms).await,
@@ -1924,6 +1954,64 @@ impl Worker {
                 let _ = events.send(BackendEvent::Error(format!("{error:#}")));
             }
             let _ = respond.send(result);
+        }));
+    }
+
+    /// Writes a Liked Songs toggle: the Web API call first, then the cached
+    /// library so the next launch serves the new state without a refetch
+    /// (Spotify's own next head probe refetches a like: it prepends to
+    /// me/tracks and moves the fingerprint). Reports the settled state —
+    /// the pre-toggle one on failure, so the optimistic heart reverts —
+    /// through [`BackendEvent::TrackLiked`]. Serialized through the same
+    /// write slot as every other catalog write.
+    async fn set_track_liked(&mut self, track: Track, liked: bool) {
+        if track.provider != crate::model::Provider::Spotify {
+            return;
+        }
+        if let Some(previous) = self.write_slot.take() {
+            let _ = previous.await;
+        }
+        let events = self.events.clone();
+        let spotify = self.spotify.clone();
+        let store = self.store.clone();
+        self.write_slot = Some(tokio::spawn(async move {
+            let result: Result<()> = async {
+                let uri = format!("spotify:track:{}", track.source_id);
+                spotify.set_track_liked(&uri, liked).await?;
+                let mut cached = store.cached_library().await?;
+                if liked {
+                    cached.liked_tracks.insert(0, track.clone());
+                } else {
+                    let source_id = track.source_id.clone();
+                    cached
+                        .liked_tracks
+                        .retain(|cached| cached.source_id != source_id);
+                }
+                store
+                    .replace_library_cache(
+                        cached.liked_tracks,
+                        cached.playlists,
+                        cached.fingerprint,
+                    )
+                    .await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    let _ = events.send(BackendEvent::TrackLiked {
+                        track: track.clone(),
+                        liked,
+                    });
+                }
+                Err(error) => {
+                    send_error(&events, error);
+                    let _ = events.send(BackendEvent::TrackLiked {
+                        track,
+                        liked: !liked,
+                    });
+                }
+            }
         }));
     }
 

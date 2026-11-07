@@ -899,6 +899,27 @@ fn mute_sends_volume_and_restores_the_previous_level() {
     fixture.no_commands_beyond_preferences();
 }
 
+#[test]
+fn clicking_a_track_heart_toggles_its_liked_state() {
+    let mut fixture = Fixture::new(false);
+    fixture.seed_playlists(&[]);
+
+    // Liked Songs is the opening route, so the seeded rows are on screen and
+    // their hearts show filled. Clicking track(0)'s heart unlikes it — the
+    // write rides to the backend and the row leaves the list optimistically.
+    fixture.update(|window, cx| window.click(("track-like", 0usize), cx));
+    match fixture.backend.commands.try_recv() {
+        Ok(BackendCommand::SetTrackLiked { liked, .. }) => assert!(!liked),
+        other => panic!("expected a like write, got {other:?}"),
+    }
+    fixture.update(|_, cx| {
+        let library = services::AppServices::library(cx).read(cx);
+        assert!(!library.is_track_liked(&track(0)));
+        assert!(library.is_track_liked(&track(1)));
+    });
+    fixture.no_commands();
+}
+
 fn artist_ref(name: &str, source_id: &str) -> model::ArtistRef {
     model::ArtistRef {
         name: name.into(),
