@@ -1104,6 +1104,13 @@ impl Worker {
                 self.queue.position_ms = 0;
                 self.queue.ended = false;
                 self.emit_daemon_context();
+                // The context queue was just (re)materialized on the daemon:
+                // entering a context clears the mirror, and broadcasts alone
+                // only fire on queue mutations, so ask for the queue now —
+                // the answer fills the drawer with what is still coming.
+                if let Ok(player) = self.connected_player() {
+                    player.refresh_queue();
+                }
             }
             PlaybackEvent::QueueChanged { upcoming } => {
                 // The daemon's own account of what is queued behind the

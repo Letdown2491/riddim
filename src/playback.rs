@@ -55,6 +55,9 @@ pub(crate) enum PlaybackCommand {
     AddToQueue {
         uri: String,
     },
+    /// Asks for the daemon's current queue; the reply arrives as a queue
+    /// changed event like every other queue report.
+    GetQueue,
     Stop,
 }
 
@@ -197,6 +200,12 @@ impl Playback {
             .send(PlaybackCommand::AddToQueue { uri: uri.into() });
     }
 
+    /// Asks the daemon to report its queue now. The answer rides the normal
+    /// event stream as a queue changed report.
+    pub fn refresh_queue(&self) {
+        let _ = self.commands.send(PlaybackCommand::GetQueue);
+    }
+
     pub fn skip_previous(&self) {
         let _ = self.commands.send(PlaybackCommand::SkipPrevious);
     }
@@ -327,6 +336,9 @@ async fn controller(
                     }
                     PlaybackCommand::AddToQueue { uri } => {
                         client.command(soloist::Command::AddToQueue { uri });
+                    }
+                    PlaybackCommand::GetQueue => {
+                        client.command(soloist::Command::GetQueue { limit: None });
                     }
                     // The WebSocket API cannot clear the queue; pausing is the
                     // closest stop, and riddim loads the next track explicitly.
