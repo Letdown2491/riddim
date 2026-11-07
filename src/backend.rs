@@ -1142,6 +1142,14 @@ impl Worker {
                     .filter_map(track_from_soloist_entity)
                     .collect();
                 if self.queue.context.is_some() {
+                    // Rebuild the mirrored queue around the playing track
+                    // before reporting: the drawer reads the report, not the
+                    // mirror, and a stale tracks list would send it an empty
+                    // upcoming until the next adoption.
+                    if let Some(current) = self.queue.tracks.first().cloned() {
+                        self.queue.tracks = self.context_queue(current);
+                        self.queue.index = Some(0);
+                    }
                     self.emit_daemon_context();
                 }
             }

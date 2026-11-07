@@ -666,6 +666,12 @@ impl Player {
                 next,
                 daemon_owned,
             } => {
+                log::info!(
+                    "queue chain: player got PlaybackContext: current={}, next={}, daemon_owned={}",
+                    current.source_id,
+                    next.len(),
+                    daemon_owned
+                );
                 let changed = self.now_playing.as_ref().is_none_or(|track| {
                     track.provider != current.provider || track.source_id != current.source_id
                 });
