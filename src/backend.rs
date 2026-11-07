@@ -506,6 +506,10 @@ pub enum BackendEvent {
     PlaybackContext {
         current: Track,
         next: Vec<Track>,
+        /// True when the daemon owns the queue (a whole context plays and it
+        /// drives the progression): the drawer mirrors the daemon's queue and
+        /// riddim's own remove/reorder cannot touch it.
+        daemon_owned: bool,
     },
     PlaybackSnapshotLoaded {
         current: Track,
@@ -1037,6 +1041,10 @@ struct Worker {
     radio: Radio,
     autoplay: Autoplay,
     session: SessionTasks,
+    /// The upcoming entries as the daemon's queue last reported them,
+    /// mapped to displayable tracks. The queue drawer mirrors this while a
+    /// context plays; riddim's own list parks meanwhile.
+    daemon_upcoming: Vec<Track>,
     /// The in-flight playlist write, if any. Writes run serialized (the
     /// next starts only after the previous settles) because the Web API
     /// rejects requests built on stale snapshots: two edits racing one
@@ -1065,6 +1073,7 @@ impl Worker {
             radio: Radio::default(),
             autoplay: Autoplay::default(),
             session: SessionTasks::default(),
+            daemon_upcoming: Vec::new(),
             write_slot: None,
         }
     }
@@ -1090,10 +1099,23 @@ impl Worker {
                         .clone()
                         .unwrap_or_else(|| format!("spotify:track:{}", track.source_id)),
                 );
-                self.queue.tracks = vec![track];
+                self.queue.tracks = self.context_queue(track);
                 self.queue.index = Some(0);
                 self.queue.position_ms = 0;
                 self.queue.ended = false;
+                self.emit_daemon_context();
+            }
+            PlaybackEvent::QueueChanged { upcoming } => {
+                // The daemon's own account of what is queued behind the
+                // current track. Authoritative, not incremental: it replaces
+                // whatever was mirrored before.
+                self.daemon_upcoming = upcoming
+                    .iter()
+                    .filter_map(track_from_soloist_entity)
+                    .collect();
+                if self.queue.context.is_some() {
+                    self.emit_daemon_context();
+                }
             }
             PlaybackEvent::ContextEnded { .. } => {
                 self.queue.ended = true;
@@ -1101,6 +1123,39 @@ impl Worker {
             }
             _ => {}
         }
+    }
+
+    /// The context-mode queue as riddim mirrors it: the playing track plus
+    /// the daemon's upcoming entries. A queued entry the daemon just started
+    /// can still head the last reported upcoming list, so a duplicate of the
+    /// playing track is dropped rather than shown twice.
+    fn context_queue(&self, current: Track) -> Vec<Track> {
+        let duplicated = self
+            .daemon_upcoming
+            .first()
+            .is_some_and(|next| next.source_id == current.source_id);
+        let mut tracks = vec![current];
+        tracks.extend(
+            self.daemon_upcoming
+                .iter()
+                .skip(if duplicated { 1 } else { 0 })
+                .cloned(),
+        );
+        tracks
+    }
+
+    /// Reports the mirrored context-mode queue to the app: the playing track
+    /// and the daemon's upcoming behind it, marked daemon-owned so the
+    /// drawer knows remove and reorder belong to the daemon.
+    fn emit_daemon_context(&mut self) {
+        let Some(current) = self.queue.tracks.first() else {
+            return;
+        };
+        let _ = self.events.send(BackendEvent::PlaybackContext {
+            current: current.clone(),
+            next: self.queue.tracks.get(1..).unwrap_or_default().to_vec(),
+            daemon_owned: true,
+        });
     }
 
     /// Kicks off the signed-in account's loads and the playback connection.
@@ -1596,12 +1651,15 @@ impl Worker {
         match self.connected_player().cloned() {
             Ok(player) => {
                 // The daemon owns the queue now: forget riddim's own so the
-                // two never disagree about what comes next.
+                // two never disagree about what comes next. The old
+                // context's upcoming mirror goes with it; the daemon
+                // reports the new context's queue as it builds it.
                 self.queue.context = Some(spotify_uri.clone());
                 self.queue.tracks = Vec::new();
                 self.queue.index = None;
                 self.queue.position_ms = 0;
                 self.queue.ended = false;
+                self.daemon_upcoming = Vec::new();
                 player.load_context(spotify_uri);
                 if let Err(error) = self.store.clear_playback_state().await {
                     send_error(&self.events, error);
@@ -1620,6 +1678,13 @@ impl Worker {
 
     async fn play_next(&mut self, track: Track) -> Result<()> {
         let index = self.queue.index.context("Nothing is currently playing")?;
+        // Context mode: the daemon owns the queue and its API only appends
+        // to it, so "play next" lands at the end of the daemon's queue —
+        // still ahead of the context's remaining tracks.
+        if self.queue.context.is_some() {
+            self.add_to_daemon_queue(track).await;
+            return Ok(());
+        }
         let mut updated_tracks = self.queue.tracks.clone();
         updated_tracks.insert(index + 1, track);
         self.replace_queue(updated_tracks, index).await
@@ -1627,9 +1692,38 @@ impl Worker {
 
     async fn append_to_queue(&mut self, track: Track) -> Result<()> {
         let index = self.queue.index.context("Nothing is currently playing")?;
+        if self.queue.context.is_some() {
+            self.add_to_daemon_queue(track).await;
+            return Ok(());
+        }
         let mut updated_tracks = self.queue.tracks.clone();
         updated_tracks.push(track);
         self.replace_queue(updated_tracks, index).await
+    }
+
+    /// Hands a track to the daemon's queue and mirrors it optimistically so
+    /// the drawer shows it before the daemon's own queue_changed arrives.
+    async fn add_to_daemon_queue(&mut self, track: Track) {
+        let uri = track.spotify_uri.clone().unwrap_or_else(|| {
+            format!(
+                "spotify:{}:{}",
+                match track.kind {
+                    MediaKind::Music => "track",
+                    MediaKind::Episode => "episode",
+                },
+                track.source_id
+            )
+        });
+        match self.connected_player() {
+            Ok(player) => player.add_to_queue(uri),
+            Err(error) => {
+                send_error(&self.events, error);
+                return;
+            }
+        }
+        self.daemon_upcoming.push(track.clone());
+        self.queue.tracks.push(track);
+        self.emit_daemon_context();
     }
 
     /// Queue-edit indexes from the drawer are relative to what's coming up
@@ -1644,6 +1738,11 @@ impl Worker {
     }
 
     async fn remove_from_queue(&mut self, index: usize) -> Result<()> {
+        if self.queue.context.is_some() {
+            // The daemon's WebSocket API takes additions only; the drawer
+            // disables these actions while a context plays anyway.
+            return Err(anyhow!("the queue belongs to the playing playlist"));
+        }
         let current = self.queue.index.context("Nothing is currently playing")?;
         let absolute = self.drawer_index_to_absolute(index)?;
         let mut updated_tracks = self.queue.tracks.clone();
@@ -1652,6 +1751,9 @@ impl Worker {
     }
 
     async fn reorder_queue_track(&mut self, index: usize, up: bool) -> Result<()> {
+        if self.queue.context.is_some() {
+            return Err(anyhow!("the queue belongs to the playing playlist"));
+        }
         let current = self.queue.index.context("Nothing is currently playing")?;
         let absolute = self.drawer_index_to_absolute(index)?;
         if up && absolute == current + 1 {
@@ -1672,7 +1774,12 @@ impl Worker {
             .set_playback_state(tracks.clone(), index, self.queue.position_ms)
             .await?;
         self.queue.tracks = tracks;
-        send_playback_context(&self.queue.tracks, index, &self.events);
+        send_playback_context(
+            &self.queue.tracks,
+            index,
+            &self.events,
+            self.queue.context.is_some(),
+        );
         Ok(())
     }
 
@@ -3019,26 +3126,16 @@ fn observe_playback(
                 PlaybackEvent::OptionsChanged { options } => {
                     Some(BackendEvent::PlaybackOptionsChanged { options })
                 }
-                PlaybackEvent::ContextTrack { item } => {
-                    // The daemon resolved the context itself; what riddim
-                    // knows about the track comes from the entity's
-                    // decorations. Adopt it as the whole context so the
-                    // player bar, seeker, and skip controls follow along.
-                    match track_from_soloist_entity(&item) {
-                        Some(track) => Some(BackendEvent::PlaybackContext {
-                            current: track,
-                            next: Vec::new(),
-                        }),
-                        None => {
-                            log::warn!(
-                                "soloist: ignoring context track riddim cannot display: {}",
-                                item.uri
-                            );
-                            None
-                        }
-                    }
+                PlaybackEvent::ContextTrack { .. } => {
+                    // The worker adopts the track and reports the mirrored
+                    // context (playing track plus the daemon's upcoming) to
+                    // the app itself; nothing to map here.
+                    None
                 }
                 PlaybackEvent::ContextEnded { .. } => Some(BackendEvent::QueueEnded),
+                // The worker mirrors the daemon's queue from this event and
+                // reports it to the app itself.
+                PlaybackEvent::QueueChanged { .. } => None,
                 PlaybackEvent::PositionChanged {
                     spotify_uri,
                     position_ms,
@@ -3070,7 +3167,7 @@ async fn load_context_track(
     let player = playback
         .as_ref()
         .context("Spotify playback is not connected")?;
-    send_playback_context(tracks, index, events);
+    send_playback_context(tracks, index, events, false);
     player.load(spotify_uri, true, 0);
     Ok(())
 }
@@ -3094,7 +3191,7 @@ fn restore_context_track(
     let player = playback
         .as_ref()
         .context("Spotify playback is not connected")?;
-    send_playback_context(tracks, index, events);
+    send_playback_context(tracks, index, events, false);
     player.load(spotify_uri, playing, position_ms);
     Ok(())
 }
@@ -3112,11 +3209,17 @@ fn restore_saved_playback(
     restore_context_track(playback, tracks, index, position_ms, false, events)
 }
 
-fn send_playback_context(tracks: &[Track], index: usize, events: &UnboundedSender<BackendEvent>) {
+fn send_playback_context(
+    tracks: &[Track],
+    index: usize,
+    events: &UnboundedSender<BackendEvent>,
+    daemon_owned: bool,
+) {
     if let Some(current) = tracks.get(index) {
         let _ = events.send(BackendEvent::PlaybackContext {
             current: current.clone(),
             next: tracks.get(index + 1..).unwrap_or_default().to_vec(),
+            daemon_owned,
         });
     }
 }

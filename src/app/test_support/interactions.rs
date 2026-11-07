@@ -638,6 +638,70 @@ fn queue_move_entries_gray_out_at_the_edges_of_the_upcoming_list() {
     fixture.no_commands();
 }
 
+/// Plants a playing track with the queue mirroring the daemon's own (a
+/// whole context plays, so the daemon owns the list) and opens the drawer.
+fn open_daemon_owned_queue(fixture: &mut Fixture) {
+    fixture.player_event(BackendEvent::PlaybackContext {
+        current: track(0),
+        next: vec![track(1), track(2)],
+        daemon_owned: true,
+    });
+    fixture.update(|window, cx| window.click("queue-toggle", cx));
+    fixture.update(|window, _| assert!(window.find("close-queue").visible()));
+    fixture.no_commands();
+}
+
+#[test]
+fn the_daemon_owned_queue_disables_move_and_remove() {
+    let mut fixture = Fixture::new(false);
+    open_daemon_owned_queue(&mut fixture);
+
+    // The daemon's WebSocket API takes additions only, so the menu grays
+    // the actions out and clicking them does nothing.
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-down", 0usize), cx));
+    fixture.no_commands();
+
+    // Toggling the More button puts the first menu away before the next
+    // row's menu opens, so only one menu is ever showing.
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, cx| window.hover(("queue-track", 1usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 1usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-remove", 1usize), cx));
+    fixture.no_commands();
+}
+
+#[test]
+fn play_next_in_a_daemon_owned_queue_degrades_to_an_append() {
+    let mut fixture = Fixture::new(false);
+    open_daemon_owned_queue(&mut fixture);
+
+    // The command still rides out; the backend translates it into the
+    // daemon's append. The drawer stays open here to close again behind it.
+    fixture.update(|window, cx| window.click("queue-toggle", cx));
+    fixture.update(|window, cx| window.hover(("spotify-track", 3usize), cx));
+    fixture.update(|window, cx| window.click(("track-actions", 3usize), cx));
+    fixture.update(|window, cx| window.click(("track-menu-next", 3usize), cx));
+    match fixture.backend.commands.try_recv().expect("play next") {
+        BackendCommand::PlayNext(_) => {}
+        command => panic!("unexpected command: {command:?}"),
+    }
+    // And the drawer scrolls to the end, where the daemon will play it,
+    // not to the top the way it does when riddim owns the queue.
+    fixture.player_event(BackendEvent::PlaybackContext {
+        current: track(0),
+        next: vec![track(1), track(2), track(3)],
+        daemon_owned: true,
+    });
+    fixture.update(|_, cx| {
+        assert_eq!(
+            services::AppServices::player(cx).read(cx).landing(),
+            Some((1, 2))
+        );
+    });
+}
+
 #[test]
 fn escape_takes_down_the_queue_menu_before_the_drawer() {
     let mut fixture = Fixture::new(false);
@@ -729,6 +793,7 @@ fn a_delivered_queue_add_records_a_landing_for_the_drawer() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(0),
         next: vec![track(2), track(1)],
+        daemon_owned: false,
     });
     fixture.update(|_, cx| {
         assert_eq!(
@@ -749,6 +814,7 @@ fn a_delivered_queue_add_records_a_landing_for_the_drawer() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(0),
         next: vec![track(2), track(1), track(3)],
+        daemon_owned: false,
     });
     fixture.update(|_, cx| {
         assert_eq!(
@@ -1037,6 +1103,7 @@ fn history_is_recorded_once_the_track_plays_and_only_once() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: vec![track(4)],
+        daemon_owned: false,
     });
     fixture.no_commands();
     fixture.player_event(BackendEvent::Playing {
@@ -1055,6 +1122,7 @@ fn a_track_that_fails_to_play_is_not_recorded() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: vec![track(4)],
+        daemon_owned: false,
     });
     fixture.player_event(BackendEvent::TrackFailed {
         spotify_uri: "spotify:track:track-3".into(),
@@ -1083,6 +1151,7 @@ fn a_reconnect_mid_track_records_history_once() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: vec![track(4)],
+        daemon_owned: false,
     });
     fixture.player_event(BackendEvent::PlaybackReconnecting);
     fixture.player_event(BackendEvent::Playing {
@@ -1116,6 +1185,7 @@ fn scrubbing_seeks_once_on_release_at_the_position_under_the_pointer() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.no_commands();
 
@@ -1148,6 +1218,7 @@ fn scrubbing_maps_through_the_painted_track_at_any_window_width() {
         fixture.player_event(BackendEvent::PlaybackContext {
             current: track(3),
             next: Vec::new(),
+            daemon_owned: false,
         });
         fixture.no_commands();
 
@@ -1171,6 +1242,7 @@ fn arrow_keys_seek_once_the_scrubber_has_focus() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.no_commands();
 
@@ -1195,6 +1267,7 @@ fn escape_during_a_scrub_abandons_it_without_seeking() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.no_commands();
 
@@ -1222,6 +1295,7 @@ fn a_scrub_whose_track_ends_mid_gesture_does_not_seek_the_next_one() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.no_commands();
 
@@ -1238,6 +1312,7 @@ fn a_scrub_whose_track_ends_mid_gesture_does_not_seek_the_next_one() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(7),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.mouse_up(at(0.75));
     fixture.no_commands();
@@ -1253,6 +1328,7 @@ fn a_scrub_preview_follows_the_pointer_before_it_commits() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.no_commands();
 
@@ -1286,6 +1362,7 @@ fn seeking_to_the_end_lands_on_the_end() {
     fixture.player_event(BackendEvent::PlaybackContext {
         current: track(3),
         next: Vec::new(),
+        daemon_owned: false,
     });
     fixture.no_commands();
 

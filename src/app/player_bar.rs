@@ -884,6 +884,11 @@ impl QueueDrawer {
     /// mirroring the playlist row menu.
     fn queue_menu(&self, palette: RiddimPalette, index: usize, cx: &mut Context<Self>) -> Div {
         let queue_len = self.player.read(cx).queue().len();
+        // While a whole context plays, the drawer mirrors the daemon's own
+        // queue; its API takes additions only, so move and remove belong to
+        // the daemon.
+        let daemon_owned = self.player.read(cx).queue_daemon_owned();
+        let movable = !daemon_owned;
         let up_id = ("queue-menu-up", index);
         let down_id = ("queue-menu-down", index);
         let remove_id = ("queue-menu-remove", index);
@@ -905,7 +910,7 @@ impl QueueDrawer {
                 }),
             )
             .child(
-                if index > 0 {
+                if index > 0 && movable {
                     components::text_menu_item(palette, up_id, "Move up").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.menu_open = None;
@@ -920,7 +925,7 @@ impl QueueDrawer {
                 .test_support(),
             )
             .child(
-                if index + 1 < queue_len {
+                if index + 1 < queue_len && movable {
                     components::text_menu_item(palette, down_id, "Move down").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.menu_open = None;
@@ -936,14 +941,18 @@ impl QueueDrawer {
             )
             .child(separator())
             .child(
-                components::text_menu_item(palette, remove_id, "Remove from queue").on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.menu_open = None;
-                        this.player
-                            .update(cx, |player, cx| player.remove_from_queue(index, cx));
-                        cx.notify();
-                    }),
-                )
+                if movable {
+                    components::text_menu_item(palette, remove_id, "Remove from queue").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.menu_open = None;
+                            this.player
+                                .update(cx, |player, cx| player.remove_from_queue(index, cx));
+                            cx.notify();
+                        }),
+                    )
+                } else {
+                    components::disabled_text_menu_item(palette, remove_id, "Remove from queue")
+                }
                 .test_support(),
             )
     }
