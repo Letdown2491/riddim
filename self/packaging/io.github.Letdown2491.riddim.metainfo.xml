@@ -56,7 +56,10 @@
         and repeat; editing owned playlists (rename, remove, reorder) and
         following new ones. Row menu buttons reveal under keyboard focus,
         Escape peels overlays back one at a time, and queueing from a row
-        menu confirms with a notice.</p>
+        menu confirms with a notice. Every track and queue row carries a
+        heart that edits your real Liked Songs, the volume control follows
+        the daemon's own reports, and a stale sign-in that cannot write
+        tells you at startup instead of failing silently.</p>
       </description>
     </release>
     <release version="0.1.1" date="2026-10-24">
