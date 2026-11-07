@@ -46,6 +46,9 @@ impl AppServices {
         let handle = backend.handle();
         let player =
             cx.new(|cx| player::Player::new(handle.clone(), cx.background_executor().now()));
+        player.update(cx, |player, cx| {
+            player.restore_volume(preferences.volume, cx)
+        });
         let session = cx.new(|_| session::Session::new(handle.clone()));
         let library = cx.new(|_| library::Library::new(handle));
         let image_cache = image_cache::BoundedImageCache::new(cx);
@@ -83,6 +86,9 @@ impl AppServices {
         let handle = backend.handle();
         let player =
             cx.new(|cx| player::Player::new(handle.clone(), cx.background_executor().now()));
+        player.update(cx, |player, cx| {
+            player.restore_volume(preferences.volume, cx)
+        });
         let session = cx.new(|_| session::Session::new(handle.clone()));
         let library = cx.new(|_| library::Library::new(handle.clone()));
         let image_cache = image_cache::BoundedImageCache::new(cx);

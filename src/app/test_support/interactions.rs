@@ -264,6 +264,7 @@ impl Fixture {
                     BackendCommand::SetThemePreference(_)
                         | BackendCommand::SetSidebarCollapsed(_)
                         | BackendCommand::SetAutoplay(_)
+                        | BackendCommand::SetVolumePreference(_)
                 ),
                 "expected at most a preference write, got {command:?}"
             );
@@ -894,7 +895,8 @@ fn mute_sends_volume_and_restores_the_previous_level() {
     assert_eq!(*fixture.backend.volume.borrow_and_update(), 0.);
     fixture.update(|window, cx| window.click("volume", cx));
     assert_eq!(*fixture.backend.volume.borrow_and_update(), initial);
-    fixture.no_commands();
+    // The mute level rides along as a preference write now.
+    fixture.no_commands_beyond_preferences();
 }
 
 fn artist_ref(name: &str, source_id: &str) -> model::ArtistRef {

@@ -270,6 +270,11 @@ async fn controller(
     // The running playback modifiers, merged from every report the daemon
     // sends (`playback_state`'s options object and options events alike).
     let mut options = soloist::PlaybackOptions::default();
+    // The last volume riddim asked for, as the daemon counts it (0-100). A
+    // freshly spawned daemon logs in a beat after its socket comes up and
+    // refuses commands until then, so the last one is replayed once the
+    // daemon reports itself logged in.
+    let mut last_volume: Option<u8> = None;
     // The last known position anchor, for interpolating between syncs.
     let mut anchor: Option<PositionAnchor> = None;
     let mut position_tick = tokio::time::interval(Duration::from_millis(500));
@@ -316,9 +321,11 @@ async fn controller(
                         client.command(soloist::Command::Seek { position_ms });
                         anchor = Some(PositionAnchor::now(position_ms as u64));
                     }
-                    PlaybackCommand::SetVolume(volume) => client.command(soloist::Command::SetVolume {
-                        volume: (volume.clamp(0., 1.) * 100.).round() as u8,
-                    }),
+                    PlaybackCommand::SetVolume(volume) => {
+                        let volume = (volume.clamp(0., 1.) * 100.).round() as u8;
+                        last_volume = Some(volume);
+                        client.command(soloist::Command::SetVolume { volume });
+                    }
                     PlaybackCommand::SetShuffle(enabled) => {
                         client.command(soloist::Command::SetShuffle { enabled });
                     }
@@ -348,8 +355,23 @@ async fn controller(
             event = soloist_events.recv() => {
                 let Some(event) = event else { return; };
                 match event {
-                    soloist::Event::AuthState { .. } => {}
+                    soloist::Event::AuthState { logged_in, .. } => {
+                        // The daemon refuses commands until its login
+                        // settles; replay the volume once it does, or a
+                        // restart leaves it at the daemon's own default.
+                        if logged_in
+                            && let Some(volume) = last_volume
+                        {
+                            client.command(soloist::Command::SetVolume { volume });
+                        }
+                    }
                     soloist::Event::PlaybackState(state) => {
+                        // A playback state report means the daemon's session
+                        // is live; state riddim's volume on it in case an
+                        // earlier apply landed before the login settled.
+                        if let Some(volume) = last_volume {
+                            client.command(soloist::Command::SetVolume { volume });
+                        }
                         if let Some(incoming) = state.options {
                             options.merge(incoming);
                             emit(

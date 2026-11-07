@@ -141,6 +141,11 @@ impl BlockingStore {
         self.call(move |store| store.set_autoplay(autoplay)).await
     }
 
+    async fn set_volume_preference(&self, volume: f32) -> Result<()> {
+        self.call(move |store| store.set_volume_preference(volume))
+            .await
+    }
+
     async fn cached_library(&self) -> Result<CachedLibrary> {
         self.call(|store| store.cached_library()).await
     }
@@ -366,6 +371,9 @@ pub enum BackendCommand {
     SetThemePreference(ThemePreference),
     SetSidebarCollapsed(bool),
     SetAutoplay(bool),
+    /// Persists the mixer volume the listener set, so a restart comes back
+    /// at the same level.
+    SetVolumePreference(f32),
     RestorePlayback {
         position_ms: u32,
         playing: bool,
@@ -978,10 +986,20 @@ async fn run(
             }
             _ = playback_health.tick() => {
                 worker.connection.reconnect_if_dead(&worker.events);
+                // A daemon that just resumed a session reports its track a
+                // beat before its queue is materialized; ask again until the
+                // upcoming list shows up, or the drawer sits empty until the
+                // next queue mutation.
+                if worker.queue.context.is_some() && worker.queue.tracks.len() <= 1 {
+                    if let Ok(player) = worker.connected_player() {
+                        player.refresh_queue();
+                    }
+                }
                 continue;
             }
             reconnected = finished(&mut worker.connection.reconnect) => {
                 worker.connection.finish_reconnect(reconnected, &worker.events, &worker.daemon_events);
+                worker.apply_volume_to_daemon(*volume.borrow_and_update());
                 if let Some((tracks, index)) = worker.connection.pending_play.take()
                     && let Err(error) = worker.play_context(tracks, index).await
                 {
@@ -991,6 +1009,9 @@ async fn run(
             }
             connected = finished(&mut worker.connection.connect) => {
                 worker.finish_connect(connected).await;
+                // A freshly spawned daemon starts at its own default volume;
+                // state riddim's before anything plays.
+                worker.apply_volume_to_daemon(*volume.borrow_and_update());
                 continue;
             }
             extended = finished(&mut worker.autoplay.task) => {
@@ -1414,6 +1435,9 @@ impl Worker {
                 self.store.set_sidebar_collapsed(collapsed).await
             }
             BackendCommand::SetAutoplay(autoplay) => self.store.set_autoplay(autoplay).await,
+            BackendCommand::SetVolumePreference(volume) => {
+                self.store.set_volume_preference(volume).await
+            }
             BackendCommand::Next => self.next_track().await,
             BackendCommand::Previous => self.previous_track().await,
             BackendCommand::Seek(position_ms) => self.seek(position_ms).await,
@@ -2434,6 +2458,15 @@ impl Worker {
             .player
             .as_ref()
             .context("Spotify playback is not connected")
+    }
+
+    /// States riddim's mixer volume on the daemon. Every fresh daemon spawns
+    /// at its own default and is told nothing until a slider move, so this
+    /// rides every connect and reconnect.
+    fn apply_volume_to_daemon(&self, volume: f32) {
+        if let Some(player) = &self.connection.player {
+            player.set_volume(volume);
+        }
     }
 
     fn configuration_is_from_environment(&self) -> bool {
