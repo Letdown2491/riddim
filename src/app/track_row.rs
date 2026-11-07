@@ -279,17 +279,10 @@ impl RenderOnce for TrackRow {
                                 .rounded_full()
                                 .hover(|style| style.bg(rgb(palette.control)))
                                 .active(|style| style.bg(rgb(palette.control_hover)))
-                                .when(!liked, |button| {
-                                    // An unliked heart reveals itself the way
-                                    // the actions button does: hidden, then
-                                    // brought out by the row's hover or the
-                                    // keyboard's focus, so quiet rows stay
-                                    // quiet.
-                                    button
-                                        .opacity(0.)
-                                        .group_hover(row_group.clone(), |style| style.opacity(1.))
-                                        .focus_visible(|style| style.opacity(1.))
-                                })
+                                // Always on screen: a filled heart records
+                                // the save, an outline one invites it —
+                                // hidden hearts teach nobody the column
+                                // exists.
                                 .child(components::icon(
                                     if liked {
                                         RiddimIcon::HeartFilled
@@ -297,7 +290,11 @@ impl RenderOnce for TrackRow {
                                         RiddimIcon::Heart
                                     },
                                     tokens::CONTROL_ICON,
-                                    palette.text_primary,
+                                    if liked {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    },
                                 ))
                                 .when_some(self.on_toggle_like, |button, handler| {
                                     button.on_click(move |event, window, cx| {
