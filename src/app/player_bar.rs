@@ -572,6 +572,10 @@ const QUEUE_MENU_WINDOW_MARGIN: Rems = Rems(0.5);
 pub(super) struct QueueDrawer {
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
+    /// Watched so a Liked Songs toggle re-renders every heart in the queue,
+    /// here and in the lists that share the track.
+    library: Entity<library::Library>,
+    _library_watcher: Subscription,
     /// The upcoming row whose action menu is open, keyed by source ID and
     /// drawer index so the same track queued twice opens only the row that
     /// was clicked.
@@ -585,10 +589,14 @@ pub(super) struct QueueDrawer {
 }
 
 impl QueueDrawer {
-    pub(super) fn new(cx: &mut App) -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let library = services::AppServices::library(cx);
+        let _library_watcher = cx.observe(&library, |_, _, cx| cx.notify());
         Self {
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
+            library,
+            _library_watcher,
             menu_open: None,
             scroll_handle: gpui_kit::UniformListScrollHandle::new(),
             scrolled_for: None,
@@ -667,9 +675,16 @@ impl QueueDrawer {
             .child(
                 now_playing
                     .map(|track| {
-                        self.row(palette, "queue-current", track, true)
-                            .test_support()
-                            .into_any_element()
+                        self.row(
+                            palette,
+                            "queue-current",
+                            "queue-like-current",
+                            track,
+                            true,
+                            cx,
+                        )
+                        .test_support()
+                        .into_any_element()
                     })
                     .unwrap_or_else(|| {
                         components::empty_state(palette, "Nothing playing").into_any_element()
@@ -722,8 +737,10 @@ impl QueueDrawer {
         &self,
         palette: RiddimPalette,
         id: impl Into<ElementId>,
+        like_id: impl Into<ElementId>,
         track: model::Track,
         current: bool,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         div()
             .id(id)
@@ -794,6 +811,50 @@ impl QueueDrawer {
                     .text_color(rgb(palette.text_muted))
                     .child(format_duration(track.duration_ms)),
             )
+            .when(track.provider == model::Provider::Spotify, |row| {
+                // The heart mirrors the track-list rows: filled when the
+                // account has saved the track, an outline inviting it
+                // otherwise. Liking is a library write on the track itself,
+                // so unlike move and remove it ignores context mode's daemon
+                // ownership.
+                let liked = services::AppServices::library(cx)
+                    .read(cx)
+                    .is_track_liked(&track);
+                let like_track = track.clone();
+                row.child(
+                    div().size(QUEUE_ACTIONS_SIZE).flex_none().child(
+                        components::button(palette, like_id)
+                            .test_support()
+                            .size(QUEUE_ACTIONS_SIZE)
+                            .rounded_full()
+                            .hover(|style| style.bg(rgb(palette.control)))
+                            .active(|style| style.bg(rgb(palette.control_hover)))
+                            .child(components::icon(
+                                if liked {
+                                    RiddimIcon::HeartFilled
+                                } else {
+                                    RiddimIcon::Heart
+                                },
+                                tokens::CONTROL_ICON,
+                                if liked {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // The heart is not the row: starting the
+                                // track underneath would be a surprise.
+                                cx.stop_propagation();
+                                this.menu_open = None;
+                                services::AppServices::library(cx).update(cx, |library, cx| {
+                                    library.set_track_liked(like_track.clone(), !liked, cx)
+                                });
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
     }
 
     /// An upcoming row with the hover-revealed More button at its end and,
@@ -821,62 +882,69 @@ impl QueueDrawer {
         let source_id = track.source_id.clone();
         let rem_size = window.rem_size();
 
-        self.row(palette, ("queue-track", index), track, false)
-            .group(row_group.clone())
-            .child(
-                div()
-                    .relative()
-                    .size(QUEUE_ACTIONS_SIZE)
-                    .flex_none()
-                    .child(
-                        components::button(palette, ("queue-actions", index))
-                            .test_support()
-                            .size(QUEUE_ACTIONS_SIZE)
-                            .rounded_full()
-                            .hover(|style| style.bg(rgb(palette.control)))
-                            .active(|style| style.bg(rgb(palette.control_hover)))
-                            .when(menu_open, |button| button.bg(rgb(palette.control)))
-                            .when(!menu_open, |button| {
-                                button
-                                    // Hidden with opacity rather than
-                                    // visibility, which would take the button
-                                    // off the tab ring entirely; keyboard
-                                    // focus then reveals it the way a
-                                    // pointer's hover does.
-                                    .opacity(0.)
-                                    .group_hover(row_group, |style| style.opacity(1.))
-                                    .focus_visible(|style| style.opacity(1.))
-                            })
-                            .child(components::icon(
-                                RiddimIcon::More,
-                                tokens::CONTROL_ICON,
-                                palette.text_primary,
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.menu_open = if menu_open {
-                                    None
-                                } else {
-                                    Some((source_id.clone(), index))
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .when_some(menu, |anchor, menu| {
-                        let menu_offset = point(
-                            QUEUE_ACTIONS_SIZE.to_pixels(rem_size),
-                            QUEUE_MENU_OFFSET.to_pixels(rem_size),
-                        );
-                        let menu_window_margin = QUEUE_MENU_WINDOW_MARGIN.to_pixels(rem_size);
-                        anchor.child(deferred(
-                            anchored()
-                                .offset(menu_offset)
-                                .anchor(Anchor::TopRight)
-                                .snap_to_window_with_margin(menu_window_margin)
-                                .child(menu),
+        self.row(
+            palette,
+            ("queue-track", index),
+            ("queue-like", index),
+            track,
+            false,
+            cx,
+        )
+        .group(row_group.clone())
+        .child(
+            div()
+                .relative()
+                .size(QUEUE_ACTIONS_SIZE)
+                .flex_none()
+                .child(
+                    components::button(palette, ("queue-actions", index))
+                        .test_support()
+                        .size(QUEUE_ACTIONS_SIZE)
+                        .rounded_full()
+                        .hover(|style| style.bg(rgb(palette.control)))
+                        .active(|style| style.bg(rgb(palette.control_hover)))
+                        .when(menu_open, |button| button.bg(rgb(palette.control)))
+                        .when(!menu_open, |button| {
+                            button
+                                // Hidden with opacity rather than
+                                // visibility, which would take the button
+                                // off the tab ring entirely; keyboard
+                                // focus then reveals it the way a
+                                // pointer's hover does.
+                                .opacity(0.)
+                                .group_hover(row_group, |style| style.opacity(1.))
+                                .focus_visible(|style| style.opacity(1.))
+                        })
+                        .child(components::icon(
+                            RiddimIcon::More,
+                            tokens::CONTROL_ICON,
+                            palette.text_primary,
                         ))
-                    }),
-            )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.menu_open = if menu_open {
+                                None
+                            } else {
+                                Some((source_id.clone(), index))
+                            };
+                            cx.notify();
+                        })),
+                )
+                .when_some(menu, |anchor, menu| {
+                    let menu_offset = point(
+                        QUEUE_ACTIONS_SIZE.to_pixels(rem_size),
+                        QUEUE_MENU_OFFSET.to_pixels(rem_size),
+                    );
+                    let menu_window_margin = QUEUE_MENU_WINDOW_MARGIN.to_pixels(rem_size);
+                    anchor.child(deferred(
+                        anchored()
+                            .offset(menu_offset)
+                            .anchor(Anchor::TopRight)
+                            .snap_to_window_with_margin(menu_window_margin)
+                            .child(menu),
+                    ))
+                }),
+        )
     }
 
     /// The edit menu for an upcoming row: move it within the queue or drop
