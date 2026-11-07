@@ -142,7 +142,10 @@ impl Playback {
         let (event_sender, event_receiver) = mpsc::unbounded_channel();
         let engine_holding = Arc::new(AtomicBool::new(false));
         tokio::spawn(controller(
-            client.clone(),
+            {
+                let client = client.clone();
+                move |command| client.command(command)
+            },
             command_receiver,
             soloist_events,
             event_sender,
@@ -250,7 +253,9 @@ impl Playback {
 /// into [`PlaybackEvent`]s, correlating the two so a track change caused by
 /// riddim's own load command is not mistaken for the current track ending.
 async fn controller(
-    client: soloist::Soloist,
+    // Dispatch to the daemon, narrowed to a callback so tests can capture
+    // what the controller would put on the wire.
+    mut send: impl FnMut(soloist::Command),
     mut commands: mpsc::UnboundedReceiver<PlaybackCommand>,
     mut soloist_events: mpsc::UnboundedReceiver<soloist::Event>,
     playback_events: mpsc::UnboundedSender<PlaybackEvent>,
@@ -293,41 +298,41 @@ async fn controller(
                         context_driven = false;
                         last_play = Some((spotify_uri.clone(), Instant::now()));
                         engine_holding.store(true, AtomicOrdering::Relaxed);
-                        client.command(soloist::Command::Play { uri: Some(soloist_uri(spotify_uri.clone())) });
+                        send(soloist::Command::Play { uri: Some(soloist_uri(spotify_uri.clone())) });
                         if !playing {
-                            client.command(soloist::Command::Pause);
+                            send(soloist::Command::Pause);
                         }
                         if position_ms > 0 {
-                            client.command(soloist::Command::Seek { position_ms });
+                            send(soloist::Command::Seek { position_ms });
                         }
                         current_uri = Some(spotify_uri);
                     }
                     PlaybackCommand::LoadContext { spotify_uri } => {
                         context_driven = true;
-                        client.command(soloist::Command::Play {
+                        send(soloist::Command::Play {
                             uri: Some(soloist_uri(spotify_uri)),
                         });
                         current_uri = None;
                     }
                     PlaybackCommand::SkipNext => {
-                        client.command(soloist::Command::SkipNext);
+                        send(soloist::Command::SkipNext);
                     }
                     PlaybackCommand::SkipPrevious => {
-                        client.command(soloist::Command::SkipPrev);
+                        send(soloist::Command::SkipPrev);
                     }
-                    PlaybackCommand::Play => client.command(soloist::Command::Play { uri: None }),
-                    PlaybackCommand::Pause => client.command(soloist::Command::Pause),
+                    PlaybackCommand::Play => send(soloist::Command::Play { uri: None }),
+                    PlaybackCommand::Pause => send(soloist::Command::Pause),
                     PlaybackCommand::Seek { position_ms } => {
-                        client.command(soloist::Command::Seek { position_ms });
+                        send(soloist::Command::Seek { position_ms });
                         anchor = Some(PositionAnchor::now(position_ms as u64));
                     }
                     PlaybackCommand::SetVolume(volume) => {
                         let volume = (volume.clamp(0., 1.) * 100.).round() as u8;
                         last_volume = Some(volume);
-                        client.command(soloist::Command::SetVolume { volume });
+                        send(soloist::Command::SetVolume { volume });
                     }
                     PlaybackCommand::SetShuffle(enabled) => {
-                        client.command(soloist::Command::SetShuffle { enabled });
+                        send(soloist::Command::SetShuffle { enabled });
                     }
                     // The daemon keeps repeat as two flags; a mode switch sets
                     // the pair. Sending both in order is Spotify's own
@@ -338,18 +343,18 @@ async fn controller(
                             soloist::RepeatMode::Context => (true, false),
                             soloist::RepeatMode::Track => (true, true),
                         };
-                        client.command(soloist::Command::SetRepeatContext { enabled: context });
-                        client.command(soloist::Command::SetRepeatTrack { enabled: track });
+                        send(soloist::Command::SetRepeatContext { enabled: context });
+                        send(soloist::Command::SetRepeatTrack { enabled: track });
                     }
                     PlaybackCommand::AddToQueue { uri } => {
-                        client.command(soloist::Command::AddToQueue { uri });
+                        send(soloist::Command::AddToQueue { uri });
                     }
                     PlaybackCommand::GetQueue => {
-                        client.command(soloist::Command::GetQueue { limit: None });
+                        send(soloist::Command::GetQueue { limit: None });
                     }
                     // The WebSocket API cannot clear the queue; pausing is the
                     // closest stop, and riddim loads the next track explicitly.
-                    PlaybackCommand::Stop => client.command(soloist::Command::Pause),
+                    PlaybackCommand::Stop => send(soloist::Command::Pause),
                 }
             }
             event = soloist_events.recv() => {
@@ -362,15 +367,18 @@ async fn controller(
                         if logged_in
                             && let Some(volume) = last_volume
                         {
-                            client.command(soloist::Command::SetVolume { volume });
+                            send(soloist::Command::SetVolume { volume });
                         }
                     }
                     soloist::Event::PlaybackState(state) => {
-                        // A playback state report means the daemon's session
-                        // is live; state riddim's volume on it in case an
-                        // earlier apply landed before the login settled.
-                        if let Some(volume) = last_volume {
-                            client.command(soloist::Command::SetVolume { volume });
+                        // The daemon's own report is the truth about its
+                        // volume: adopt it, so a change made elsewhere —
+                        // Spotify Connect from a phone, another session —
+                        // is not stomped back to riddim's last request.
+                        // The logged-in replay above is what restores
+                        // riddim's volume over a restart.
+                        if let Some(volume) = state.volume {
+                            last_volume = Some(volume);
                         }
                         if let Some(incoming) = state.options {
                             options.merge(incoming);
@@ -490,11 +498,19 @@ async fn controller(
                             });
                         }
                     }
-                    // riddim's own volume watch is the source of truth;
-                    // command results are advisory, errors are logged. The
-                    // options events carry the shuffle/repeat state.
-                    soloist::Event::VolumeChanged { .. }
-                    | soloist::Event::DeviceChanged { .. }
+                    // Volume can move at the daemon without riddim asking —
+                    // Spotify Connect from a phone, another session. Adopt
+                    // it so riddim's next replay and its own view of "the
+                    // last volume asked for" stay honest; the app's mixer
+                    // watch remains the source of truth for riddim's own
+                    // requests.
+                    soloist::Event::VolumeChanged { volume } => {
+                        last_volume = Some(volume);
+                    }
+                    // Command results are advisory, errors are logged. The
+                    // device and context events carry nothing the player
+                    // needs beyond what the state reports bring.
+                    soloist::Event::DeviceChanged { .. }
                     | soloist::Event::ContextChanged { .. }
                     | soloist::Event::CommandResult { .. } => {}
                     soloist::Event::QueueChanged { upcoming, .. } => emit(
@@ -628,4 +644,116 @@ pub(crate) async fn delete_soloist_api_key() -> Result<()> {
         Err(error) => Err(anyhow!(error)),
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `PlaybackState` report carrying nothing but its volume, standing in
+    /// for the daemon's periodic session reports.
+    fn state_with_volume(volume: Option<u8>) -> soloist::PlaybackState {
+        soloist::PlaybackState {
+            status: None,
+            item: None,
+            position: None,
+            volume,
+            is_active: false,
+            options: None,
+        }
+    }
+
+    /// Spawns the controller with its daemon side captured, so tests assert
+    /// on the commands that would reach the wire.
+    struct Harness {
+        commands: mpsc::UnboundedSender<PlaybackCommand>,
+        events: mpsc::UnboundedSender<soloist::Event>,
+        daemon: mpsc::UnboundedReceiver<soloist::Command>,
+    }
+
+    fn harness() -> Harness {
+        let (commands, command_receiver) = mpsc::unbounded_channel();
+        let (events, event_receiver) = mpsc::unbounded_channel();
+        let (playback_sender, _playback_receiver) = mpsc::unbounded_channel();
+        let (daemon_sender, daemon) = mpsc::unbounded_channel();
+        tokio::spawn(controller(
+            move |command| {
+                let _ = daemon_sender.send(command);
+            },
+            command_receiver,
+            event_receiver,
+            playback_sender,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        Harness {
+            commands,
+            events,
+            daemon,
+        }
+    }
+
+    /// Drains the daemon's command channel until a beat passes with nothing
+    /// on it. The controller processes its inputs in order, so anything it
+    /// sends in reaction to a dispatched event arrives well inside the wait.
+    async fn sent_to_daemon(harness: &mut Harness) -> Vec<soloist::Command> {
+        let mut sent = Vec::new();
+        while let Ok(Some(command)) =
+            tokio::time::timeout(Duration::from_millis(100), harness.daemon.recv()).await
+        {
+            sent.push(command);
+        }
+        sent
+    }
+
+    #[tokio::test]
+    async fn a_volume_reported_by_the_daemon_is_adopted_not_reverted() {
+        let mut harness = harness();
+
+        // The listener drags riddim's slider to 80%.
+        harness
+            .commands
+            .send(PlaybackCommand::SetVolume(0.8))
+            .unwrap();
+        assert_eq!(
+            sent_to_daemon(&mut harness).await,
+            vec![soloist::Command::SetVolume { volume: 80 }],
+        );
+
+        // They then set the true volume from their phone over Spotify
+        // Connect, and the daemon reports its state with it. riddim must
+        // adopt 40 — re-sending 80 would fight a change it was not the
+        // author of.
+        harness
+            .events
+            .send(soloist::Event::PlaybackState(state_with_volume(Some(40))))
+            .unwrap();
+        assert_eq!(sent_to_daemon(&mut harness).await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_volume_changed_event_adopts_the_daemons_volume() {
+        let mut harness = harness();
+
+        // The listener drags riddim's slider to 80%, then the daemon reports
+        // a change made elsewhere to 30% through the volume event, with the
+        // state reports that follow carrying no volume of their own. The
+        // next report must not resurrect 80.
+        harness
+            .commands
+            .send(PlaybackCommand::SetVolume(0.8))
+            .unwrap();
+        assert_eq!(
+            sent_to_daemon(&mut harness).await,
+            vec![soloist::Command::SetVolume { volume: 80 }],
+        );
+        harness
+            .events
+            .send(soloist::Event::VolumeChanged { volume: 30 })
+            .unwrap();
+        harness
+            .events
+            .send(soloist::Event::PlaybackState(state_with_volume(None)))
+            .unwrap();
+        assert_eq!(sent_to_daemon(&mut harness).await, vec![]);
+    }
 }
