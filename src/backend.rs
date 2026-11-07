@@ -1244,6 +1244,23 @@ impl Worker {
             return Ok(());
         }
         log::info!("startup: account authorized");
+        // A token from an older consent screen keeps its original scopes
+        // across refreshes, so features this build gained later — likes,
+        // playlist edits — fail their writes with 403s until one browser
+        // re-approval. Say so once, up front, instead of on each failed
+        // write.
+        if let Ok(missing) = self.spotify.missing_scopes().await
+            && !missing.is_empty()
+        {
+            send_error(
+                &self.events,
+                format!(
+                    "Spotify needs a one-time re-approval to grant riddim new \
+                     permissions ({}): sign out and back in from Settings",
+                    missing.join(", "),
+                ),
+            );
+        }
         self.serve_cached_library().await;
         self.start_account_loads().await;
         self.connection.begin_connect(PlaybackConnectionRequest);

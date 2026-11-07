@@ -281,8 +281,8 @@ fn is_scope_error(status: u16, body: &str) -> bool {
     body.contains("insufficient") && body.contains("scope")
 }
 
-const SCOPE_ERROR_MESSAGE: &str = "Spotify needs a one-time re-approval for playlist edits: \
-     sign out and back in from Settings to grant it";
+const SCOPE_ERROR_MESSAGE: &str = "Spotify needs a one-time re-approval for likes and \
+     playlist edits: sign out and back in from Settings to grant it";
 
 /// Maps a failed write request to an error whose message a user can act
 /// on. The 403 body is only readable here, while rspotify still holds the
@@ -350,6 +350,9 @@ fn authorization_nonce() -> Result<String> {
 #[derive(Clone)]
 pub struct Spotify {
     client: AuthCodePkceSpotify,
+    /// The scopes this build asks for, so a token granted by an older
+    /// consent screen can be diffed against what the app needs now.
+    requested_scopes: Vec<String>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     gate: Arc<RateLimitGate>,
 }
@@ -381,6 +384,7 @@ impl Spotify {
             token_refreshing: false,
             ..Default::default()
         };
+        let requested_scopes: Vec<String> = oauth.scopes.iter().cloned().collect();
         let client = AuthCodePkceSpotify::with_config(credentials, oauth, config);
         let saved_token = if load_saved_token {
             credential_worker::run(TokenVault::load).await?
@@ -396,9 +400,37 @@ impl Spotify {
         }
         Ok(Self {
             client,
+            requested_scopes,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             gate: Arc::new(RateLimitGate::default()),
         })
+    }
+
+    /// The scopes this build asks for that the current token was not
+    /// granted. A token keeps the scope set of the consent screen that
+    /// produced it across every refresh — Spotify never broadens on
+    /// refresh — so features added later fail their writes with
+    /// "Insufficient client scope" until one browser re-approval. Empty
+    /// when the token covers everything, or when there is no token yet
+    /// (an unauthorized account is a different state, handled upstream).
+    pub async fn missing_scopes(&self) -> Result<Vec<String>> {
+        let guard = self
+            .client
+            .token
+            .lock()
+            .await
+            .map_err(|_| anyhow!("could not lock Spotify token state"))?;
+        let Some(token) = guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut missing: Vec<String> = self
+            .requested_scopes
+            .iter()
+            .filter(|scope| !token.scopes.contains(scope.as_str()))
+            .cloned()
+            .collect();
+        missing.sort();
+        Ok(missing)
     }
 
     pub async fn is_authorized(&self) -> Result<bool> {
@@ -1417,10 +1449,44 @@ impl TokenVault {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientIdSource, Duration, ErrorKind, NotAuthorized, RateLimitGate, anyhow, artwork_url,
-        classify_error, is_scope_error, resolve_configuration, valid_client_id,
+        ClientIdSource, Duration, ErrorKind, NotAuthorized, RateLimitGate, Spotify, anyhow,
+        artwork_url, classify_error, is_scope_error, resolve_configuration, valid_client_id,
     };
     use rspotify::model::Image;
+
+    #[tokio::test]
+    async fn missing_scopes_reports_what_an_old_consent_did_not_grant() {
+        let spotify = Spotify::from_client_id("test-client-id", false)
+            .await
+            .unwrap();
+
+        // No token yet: an unauthorized account is a separate upstream
+        // state, so the diff has nothing to say.
+        assert_eq!(
+            spotify.missing_scopes().await.unwrap(),
+            Vec::<String>::new()
+        );
+
+        // A token from an older consent screen: only what riddim asked for
+        // before likes and playlist edits arrived.
+        let mut token = rspotify::Token::default();
+        token.scopes = ["user-library-read", "streaming"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        *spotify.client.token.lock().await.unwrap() = Some(token);
+
+        let missing = spotify.missing_scopes().await.unwrap();
+        assert!(missing.contains(&"user-library-modify".to_string()));
+        assert!(
+            missing
+                .iter()
+                .any(|scope| scope.starts_with("playlist-modify"))
+        );
+        // Granted scopes stay out of the report.
+        assert!(!missing.contains(&"streaming".to_string()));
+        assert!(!missing.contains(&"user-library-read".to_string()));
+    }
 
     fn status_error(status: u16, retry_after: Option<&str>) -> anyhow::Error {
         let mut builder = gpui_kit::http_client::http::Response::builder().status(status);
