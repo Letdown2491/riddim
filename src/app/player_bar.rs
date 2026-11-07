@@ -350,6 +350,9 @@ impl PlayerBar {
                     } else {
                         PLAYER_LEFT_WIDTH
                     })
+                    // When the viewport cannot fit the bar, the track info
+                    // gives up its room first; the artwork keeps its slot.
+                    .min_w(tokens::PLAYER_ARTWORK.size)
                     .flex()
                     .items_center()
                     .gap_3()
@@ -370,10 +373,14 @@ impl PlayerBar {
             .child(
                 div()
                     .w(if compact {
-                        progress_slider_width + PROGRESS_TIME_WIDTH * 2. + PROGRESS_GAP * 2.
+                        progress_slider_width
+                            + PROGRESS_TIME_WIDTH * 2.
+                            + PROGRESS_GAP * 2.
+                            + COMPACT_MODE_TOGGLES_WIDTH
                     } else {
                         PLAYER_CENTER_WIDTH
                     })
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -383,21 +390,16 @@ impl PlayerBar {
                             .flex()
                             .items_center()
                             .gap_2()
-                            // The mode toggles flank the transport where the
-                            // window has room; the compact strip keeps the
-                            // transport alone.
-                            .when(!compact, |row| {
-                                row.child(self.mode_button(
-                                    palette,
-                                    "shuffle",
-                                    RiddimIcon::Shuffle,
-                                    "Shuffle",
-                                    can_shuffle,
-                                    shuffle,
-                                    cx,
-                                    |player, cx| player.set_shuffle(!player.shuffle(), cx),
-                                ))
-                            })
+                            .child(self.mode_button(
+                                palette,
+                                "shuffle",
+                                RiddimIcon::Shuffle,
+                                "Shuffle",
+                                can_shuffle,
+                                shuffle,
+                                cx,
+                                |player, cx| player.set_shuffle(!player.shuffle(), cx),
+                            ))
                             .child(
                                 components::icon_button(palette, "previous", RiddimIcon::SkipBack)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -436,22 +438,20 @@ impl PlayerBar {
                                         this.player.update(cx, |player, cx| player.next(cx));
                                     })),
                             )
-                            .when(!compact, |row| {
-                                row.child(self.mode_button(
-                                    palette,
-                                    "repeat",
-                                    if repeat == soloist::RepeatMode::Track {
-                                        RiddimIcon::RepeatOne
-                                    } else {
-                                        RiddimIcon::Repeat
-                                    },
-                                    "Repeat",
-                                    can_repeat,
-                                    repeat != soloist::RepeatMode::Off,
-                                    cx,
-                                    |player, cx| player.cycle_repeat(cx),
-                                ))
-                            }),
+                            .child(self.mode_button(
+                                palette,
+                                "repeat",
+                                if repeat == soloist::RepeatMode::Track {
+                                    RiddimIcon::RepeatOne
+                                } else {
+                                    RiddimIcon::Repeat
+                                },
+                                "Repeat",
+                                can_repeat,
+                                repeat != soloist::RepeatMode::Off,
+                                cx,
+                                |player, cx| player.cycle_repeat(cx),
+                            )),
                     )
                     .child(
                         div()
@@ -484,6 +484,7 @@ impl PlayerBar {
                     } else {
                         PLAYER_RIGHT_WIDTH
                     })
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -935,14 +936,15 @@ impl QueueDrawer {
             )
             .child(separator())
             .child(
-                components::text_menu_item(palette, remove_id, "Remove from queue")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                components::text_menu_item(palette, remove_id, "Remove from queue").on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.menu_open = None;
                         this.player
                             .update(cx, |player, cx| player.remove_from_queue(index, cx));
                         cx.notify();
-                    }))
-                    .test_support(),
+                    }),
+                )
+                .test_support(),
             )
     }
 }

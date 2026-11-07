@@ -197,9 +197,11 @@ const PLAYER_RIGHT_WIDTH: Rems = Rems(15.);
 const PROGRESS_SLIDER_WIDTH: Rems = Rems(21.25);
 const PROGRESS_TIME_WIDTH: Rems = Rems(2.25);
 const PROGRESS_GAP: Rems = Rems(0.5);
-/// The width the compact player keeps for everything but the progress slider,
-/// and the narrowest that slider gets.
-const COMPACT_PLAYER_RESERVED_WIDTH: Rems = Rems(31.25);
+/// The width the compact player keeps for everything but the progress slider:
+/// the left section, the slider row's times and gaps, the two mode toggles in
+/// the transport, the right section, and the bar's own gaps and padding.
+/// Also the narrowest that slider gets.
+const COMPACT_PLAYER_RESERVED_WIDTH: Rems = Rems(37.25);
 const COMPACT_PROGRESS_SLIDER_MIN_WIDTH: Rems = Rems(10.);
 const COMPACT_BREAKPOINT: Rems = Rems(60.);
 const COMPACT_PLAYER_BREAKPOINT: Rems = Rems(71.);
@@ -231,6 +233,9 @@ const SIDEBAR_FILL_INSET: Rems = Rems(0.125);
 const CATALOG_STALE_TIME: Duration = Duration::from_secs(5 * 60);
 const COMPACT_PLAYER_LEFT_WIDTH: Rems = Rems(13.75);
 const COMPACT_PLAYER_RIGHT_WIDTH: Rems = Rems(6.);
+/// Shuffle and repeat flank the transport in both layouts; two `size_10`
+/// buttons and their gaps.
+const COMPACT_MODE_TOGGLES_WIDTH: Rems = Rems(6.);
 
 fn sidebar_transition_duration(
     current_width: Rems,
