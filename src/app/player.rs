@@ -406,6 +406,15 @@ impl Player {
         cx.notify();
     }
 
+    /// Applies the volume the listener left behind, before the playback
+    /// connection exists; the backend states it on the daemon at connect.
+    pub(super) fn restore_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume = volume;
+        self.volume_before_mute = volume.max(0.2);
+        self.deliver(BackendCommand::SetVolume(volume), cx);
+        cx.notify();
+    }
+
     pub(super) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         if self.volume > 0. {
             self.volume_before_mute = self.volume;
@@ -414,6 +423,7 @@ impl Player {
             self.volume = self.volume_before_mute.max(0.2);
         }
         self.deliver(BackendCommand::SetVolume(self.volume), cx);
+        self.deliver(BackendCommand::SetVolumePreference(self.volume), cx);
         cx.notify();
     }
 
@@ -445,6 +455,7 @@ impl Player {
     pub(super) fn end_volume_drag(&mut self, cx: &mut Context<Self>) {
         if self.volume_dragging {
             self.volume_dragging = false;
+            self.deliver(BackendCommand::SetVolumePreference(self.volume), cx);
             cx.notify();
         }
     }

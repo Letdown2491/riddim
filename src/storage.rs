@@ -24,11 +24,13 @@ pub enum ThemePreference {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppPreferences {
     pub sidebar_collapsed: bool,
     pub theme: ThemePreference,
     pub autoplay: bool,
+    /// The mixer volume the listener left behind, as a 0..1 fraction.
+    pub volume: f32,
 }
 
 impl Default for AppPreferences {
@@ -38,6 +40,7 @@ impl Default for AppPreferences {
             theme: ThemePreference::default(),
             // Autoplay is on unless the listener turned it off.
             autoplay: true,
+            volume: 0.72,
         }
     }
 }
@@ -214,11 +217,21 @@ impl Store {
             _ => ThemePreference::System,
         };
         let autoplay = self.preference("autoplay")?.as_deref() != Some("false");
+        let volume = self
+            .preference("volume")?
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|volume| (0.0..=1.0).contains(volume))
+            .unwrap_or(0.72);
         Ok(AppPreferences {
             sidebar_collapsed,
             theme,
             autoplay,
+            volume,
         })
+    }
+
+    pub fn set_volume_preference(&mut self, volume: f32) -> Result<()> {
+        self.set_preference("volume", format!("{volume}").as_str())
     }
 
     pub fn set_autoplay(&mut self, autoplay: bool) -> Result<()> {
@@ -638,12 +651,14 @@ mod tests {
         store.set_sidebar_collapsed(true).unwrap();
         store.set_theme_preference(ThemePreference::Dark).unwrap();
         store.set_autoplay(false).unwrap();
+        store.set_volume_preference(0.4).unwrap();
         assert_eq!(
             store.preferences().unwrap(),
             AppPreferences {
                 sidebar_collapsed: true,
                 theme: ThemePreference::Dark,
                 autoplay: false,
+                volume: 0.4,
             }
         );
     }
