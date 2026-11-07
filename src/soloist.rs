@@ -339,9 +339,21 @@ async fn connection_loop(
                 let (mut sink, mut stream) = futures::StreamExt::split(stream);
                 // Ask for the daemon's current state up front, so riddim can
                 // follow an in-progress session instead of assuming the
-                // engine came up empty.
+                // engine came up empty. The queue comes with it: the daemon
+                // answers with a queue_changed carrying the full upcoming
+                // list, which seeds the drawer's mirror of its queue.
                 if sink
                     .send(Message::text(Command::GetState.to_message()))
+                    .await
+                    .is_err()
+                {
+                    let _ = connected.send(false);
+                    continue;
+                }
+                if sink
+                    .send(Message::text(
+                        Command::GetQueue { limit: None }.to_message(),
+                    ))
                     .await
                     .is_err()
                 {

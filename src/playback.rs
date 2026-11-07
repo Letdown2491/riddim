@@ -50,6 +50,11 @@ pub(crate) enum PlaybackCommand {
     SetShuffle(bool),
     /// Repeats per Spotify's cycle; the daemon hears the flag pair.
     SetRepeat(soloist::RepeatMode),
+    /// Queues a track into the daemon's own queue. Meaningful only while a
+    /// context plays: that queue is what the daemon advances through.
+    AddToQueue {
+        uri: String,
+    },
     Stop,
 }
 
@@ -92,6 +97,13 @@ pub enum PlaybackEvent {
     /// Context mode: the daemon ran out of music.
     ContextEnded {
         spotify_uri: String,
+    },
+    /// The daemon's queue changed. `upcoming` is the full list of entries
+    /// queued behind the current one (a whole context's remaining tracks plus
+    /// anything queued into it), as the daemon reports it — the truth the
+    /// queue drawer mirrors while a context plays.
+    QueueChanged {
+        upcoming: Vec<soloist::Entity>,
     },
 }
 
@@ -175,6 +187,14 @@ impl Playback {
 
     pub fn skip_next(&self) {
         let _ = self.commands.send(PlaybackCommand::SkipNext);
+    }
+
+    /// Queues a track into the daemon's own queue, which it plays after the
+    /// tracks already queued there. The drawer mirrors the daemon's answer.
+    pub fn add_to_queue(&self, uri: impl Into<String>) {
+        let _ = self
+            .commands
+            .send(PlaybackCommand::AddToQueue { uri: uri.into() });
     }
 
     pub fn skip_previous(&self) {
@@ -305,6 +325,9 @@ async fn controller(
                         client.command(soloist::Command::SetRepeatContext { enabled: context });
                         client.command(soloist::Command::SetRepeatTrack { enabled: track });
                     }
+                    PlaybackCommand::AddToQueue { uri } => {
+                        client.command(soloist::Command::AddToQueue { uri });
+                    }
                     // The WebSocket API cannot clear the queue; pausing is the
                     // closest stop, and riddim loads the next track explicitly.
                     PlaybackCommand::Stop => client.command(soloist::Command::Pause),
@@ -433,15 +456,19 @@ async fn controller(
                             });
                         }
                     }
-                    // riddim's own volume watch is the source of truth, and
-                    // queue/context changes drive nothing in the app yet;
+                    // riddim's own volume watch is the source of truth;
                     // command results are advisory, errors are logged. The
                     // options events carry the shuffle/repeat state.
                     soloist::Event::VolumeChanged { .. }
                     | soloist::Event::DeviceChanged { .. }
                     | soloist::Event::ContextChanged { .. }
-                    | soloist::Event::QueueChanged { .. }
                     | soloist::Event::CommandResult { .. } => {}
+                    soloist::Event::QueueChanged { upcoming, .. } => emit(
+                        &playback_events,
+                        PlaybackEvent::QueueChanged {
+                            upcoming: upcoming.into_iter().map(|entry| entry.item).collect(),
+                        },
+                    ),
                     soloist::Event::OptionsChanged { options: incoming } => {
                         options.merge(incoming);
                         emit(

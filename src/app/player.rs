@@ -46,6 +46,10 @@ pub(super) struct Player {
     now_playing: Option<model::Track>,
     context: Arc<[model::Track]>,
     queue: Arc<[model::Track]>,
+    /// True while the queue mirrors the daemon's own (a context plays and it
+    /// drives the progression): remove and reorder in the drawer are the
+    /// daemon's business, and queue adds land at the end.
+    queue_daemon_owned: bool,
     playing: bool,
     loading: bool,
     /// The Spotify context URI riddim handed to the daemon as a whole
@@ -82,6 +86,7 @@ impl Player {
             now_playing: None,
             context: Arc::default(),
             queue: Arc::default(),
+            queue_daemon_owned: false,
             playing: false,
             loading: false,
             context_uri: None,
@@ -110,6 +115,12 @@ impl Player {
 
     pub(super) fn queue(&self) -> &Arc<[model::Track]> {
         &self.queue
+    }
+
+    /// True while the drawer mirrors the daemon's own queue: remove and
+    /// reorder are disabled, and queue adds land at the end.
+    pub(super) fn queue_daemon_owned(&self) -> bool {
+        self.queue_daemon_owned
     }
 
     pub(super) fn playing(&self) -> bool {
@@ -342,7 +353,13 @@ impl Player {
     pub(super) fn play_next(&mut self, track: model::Track, cx: &mut Context<Self>) -> bool {
         let delivered = self.deliver(BackendCommand::PlayNext(track), cx);
         if delivered {
-            self.pending_landing = Some(QueueLanding::Next);
+            // The daemon's queue takes additions only, so "play next"
+            // degrades to appending at the end like the add action.
+            self.pending_landing = Some(if self.queue_daemon_owned {
+                QueueLanding::End
+            } else {
+                QueueLanding::Next
+            });
         }
         delivered
     }
@@ -478,6 +495,7 @@ impl Player {
         self.now_playing = None;
         self.context = Arc::default();
         self.queue = Arc::default();
+        self.queue_daemon_owned = false;
         self.context_uri = None;
         self.set_playback(false, cx);
         self.loading = false;
@@ -622,6 +640,7 @@ impl Player {
                 position_ms,
             } => {
                 self.adopt_context(current, next);
+                self.queue_daemon_owned = false;
                 self.context_uri = None;
                 self.clock
                     .reset(position_ms, cx.background_executor().now());
@@ -631,11 +650,16 @@ impl Player {
                 self.history_pending = true;
                 cx.notify();
             }
-            BackendEvent::PlaybackContext { current, next } => {
+            BackendEvent::PlaybackContext {
+                current,
+                next,
+                daemon_owned,
+            } => {
                 let changed = self.now_playing.as_ref().is_none_or(|track| {
                     track.provider != current.provider || track.source_id != current.source_id
                 });
                 self.adopt_context(current, next);
+                self.queue_daemon_owned = daemon_owned;
                 if let Some(landing) = self.pending_landing.take() {
                     self.landing_generation += 1;
                     let index = match landing {
