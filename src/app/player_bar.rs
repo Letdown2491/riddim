@@ -816,7 +816,7 @@ impl QueueDrawer {
                 menu_index == &index && source_id == &track.source_id
             });
         let menu = menu_open
-            .then(|| self.queue_menu(palette, index, cx))
+            .then(|| self.queue_menu(palette, index, &track, cx))
             .map(IntoElement::into_any_element);
         let source_id = track.source_id.clone();
         let rem_size = window.rem_size();
@@ -882,7 +882,13 @@ impl QueueDrawer {
     /// The edit menu for an upcoming row: move it within the queue or drop
     /// it. The move entries gray out at the edges of the upcoming list,
     /// mirroring the playlist row menu.
-    fn queue_menu(&self, palette: RiddimPalette, index: usize, cx: &mut Context<Self>) -> Div {
+    fn queue_menu(
+        &self,
+        palette: RiddimPalette,
+        index: usize,
+        track: &model::Track,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let queue_len = self.player.read(cx).queue().len();
         // While a whole context plays, the drawer mirrors the daemon's own
         // queue; its API takes additions only, so move and remove belong to
@@ -892,6 +898,15 @@ impl QueueDrawer {
         let up_id = ("queue-menu-up", index);
         let down_id = ("queue-menu-down", index);
         let remove_id = ("queue-menu-remove", index);
+        // Liking is a library write, not a queue edit, so it ignores
+        // `movable`: a track the daemon queued is still the account's to
+        // save.
+        let like_id = ("queue-menu-like", index);
+        let like_track = track.clone();
+        let liked = track.provider == model::Provider::Spotify
+            && services::AppServices::library(cx)
+                .read(cx)
+                .is_track_liked(track);
         let separator = || {
             div()
                 .mx_1()
@@ -952,6 +967,30 @@ impl QueueDrawer {
                     )
                 } else {
                     components::disabled_text_menu_item(palette, remove_id, "Remove from queue")
+                }
+                .test_support(),
+            )
+            .child(separator())
+            .child(
+                if track.provider == model::Provider::Spotify {
+                    components::text_menu_item(
+                        palette,
+                        like_id,
+                        if liked {
+                            "Remove from Liked Songs"
+                        } else {
+                            "Add to Liked Songs"
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu_open = None;
+                        services::AppServices::library(cx).update(cx, |library, cx| {
+                            library.set_track_liked(like_track.clone(), !liked, cx)
+                        });
+                        cx.notify();
+                    }))
+                } else {
+                    components::disabled_text_menu_item(palette, like_id, "Add to Liked Songs")
                 }
                 .test_support(),
             )

@@ -195,6 +195,9 @@ impl TrackList {
             .filter(|album| album.source_id.is_some())
             .filter(|album| album.source_id != self.current_album_id);
         let track_url = format!("https://open.spotify.com/track/{}", track.source_id);
+        let like_track = track.clone();
+        let like_id = ("track-menu-like", index);
+        let liked = self.library.read(cx).is_track_liked(track);
         let play_id = ("track-menu-play", index);
         let next_id = ("track-menu-next", index);
         let queue_id = ("track-menu-queue", index);
@@ -281,6 +284,29 @@ impl TrackList {
                         ("track-menu-add-playlist", index),
                         "Add to playlist…",
                     )
+                }
+                .test_support(),
+            )
+            .child(
+                if track.provider == model::Provider::Spotify {
+                    components::text_menu_item(
+                        palette,
+                        like_id,
+                        if liked {
+                            "Remove from Liked Songs"
+                        } else {
+                            "Add to Liked Songs"
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu_open = None;
+                        this.library.update(cx, |library, cx| {
+                            library.set_track_liked(like_track.clone(), !liked, cx)
+                        });
+                        cx.notify();
+                    }))
+                } else {
+                    components::disabled_text_menu_item(palette, like_id, "Add to Liked Songs")
                 }
                 .test_support(),
             )

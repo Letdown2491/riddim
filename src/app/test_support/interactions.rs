@@ -920,6 +920,62 @@ fn clicking_a_track_heart_toggles_its_liked_state() {
     fixture.no_commands();
 }
 
+#[test]
+fn the_track_menu_toggles_liked_songs() {
+    let mut fixture = Fixture::new(false);
+    fixture.seed_playlists(&[]);
+
+    // Liked Songs is the opening route, so the seeded rows are liked and
+    // the menu offers the remove. Opening the menu must not play the row.
+    fixture.update(|window, cx| window.hover(("spotify-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("track-actions", 0usize), cx));
+    fixture.update(|window, cx| window.click(("track-menu-like", 0usize), cx));
+    match fixture.backend.commands.try_recv() {
+        Ok(BackendCommand::SetTrackLiked { track, liked }) => {
+            assert_eq!(track.source_id, "track-0");
+            assert!(!liked);
+        }
+        other => panic!("expected a like write, got {other:?}"),
+    }
+    fixture.update(|_, cx| {
+        assert!(
+            !services::AppServices::library(cx)
+                .read(cx)
+                .is_track_liked(&track(0))
+        );
+    });
+    fixture.no_commands();
+}
+
+#[test]
+fn liking_survives_a_daemon_owned_queue() {
+    let mut fixture = Fixture::new(false);
+    open_daemon_owned_queue(&mut fixture);
+
+    // Move and remove belong to the daemon in this mode, but liking is a
+    // library write on the track itself, so the entry still acts. The
+    // drawer's rows are the upcoming tracks; the now-playing one sits
+    // above them, and the fixture library starts with every track liked.
+    fixture.update(|window, cx| window.hover(("queue-track", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 0usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-like", 0usize), cx));
+    match fixture.backend.commands.try_recv() {
+        Ok(BackendCommand::SetTrackLiked { track, liked }) => {
+            assert_eq!(track.source_id, "track-1");
+            assert!(!liked);
+        }
+        other => panic!("expected a like write, got {other:?}"),
+    }
+    fixture.update(|_, cx| {
+        assert!(
+            !services::AppServices::library(cx)
+                .read(cx)
+                .is_track_liked(&track(1))
+        );
+    });
+    fixture.no_commands();
+}
+
 fn artist_ref(name: &str, source_id: &str) -> model::ArtistRef {
     model::ArtistRef {
         name: name.into(),
