@@ -45,7 +45,7 @@ pub(super) const SIDEBAR_TOP_INSET: Rems = Rems(3.25);
 
 pub(super) const PLAYLIST_ROW_HEIGHT: Rems = Rems(4.75);
 pub(super) const ALBUM_CARD_HEIGHT: Rems = Rems(15.25);
-pub(super) const QUEUE_DRAWER_WIDTH: Rems = Rems(26.25);
+pub(super) const QUEUE_DRAWER_WIDTH: Rems = Rems(28.75);
 pub(super) const QUEUE_ROW_HEIGHT: Rems = Rems(3.875);
 pub(super) const QUEUE_CURRENT_ROW_HEIGHT: Rems = Rems(4.5);
 
