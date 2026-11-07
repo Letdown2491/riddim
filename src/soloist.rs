@@ -1339,6 +1339,32 @@ mod tests {
         assert!(parse_event("not json at all").is_none());
     }
 
+    /// The daemon's real get_queue reply, captured live in the fresh
+    /// post-resume state: wrapped entries (`uid`/`source`/`item`) with full
+    /// decorations. Guards the parse against unwrapping or decoration drift.
+    #[test]
+    fn captured_daemon_queue_parses() {
+        let text = r#"{"type":"queue_changed","previous":[],"upcoming":[{"uid":"a10a02c596396c92","source":"context","item":{"uri":"spotify:track:4vxVFPd2rCyRcobot4utR9","entity_type":"track","decorations":{"identity":{"name":"Coffee Shop Soundtrack"},"visual_identity":{"cover":[{"url":"https://i.scdn.co/image/ab67616d00004851466829e3112c361f1b00f4a0","size":"small"},{"url":"https://i.scdn.co/image/ab67616d00001e02466829e3112c361f1b00f4a0","size":"default"},{"url":"https://i.scdn.co/image/ab67616d0000b273466829e3112c361f1b00f4a0","size":"large"},{"url":"https://i.scdn.co/image/ab67616d0000b273466829e3112c361f1b00f4a0","size":"xlarge"}]},"parent":{"entity":{"uri":"spotify:album:27ojxapXfPZ6YmVfwuMTc0","entity_type":"album","decorations":{"identity":{"name":"Put Up Or Shut Up"}}}},"creators":[{"entity":{"uri":"spotify:artist:46gyXjRIvN1NL1eCB8GBxo","entity_type":"artist","decorations":{"identity":{"name":"All Time Low"}}}}],"playback":{"duration_ms":181000,"content_ratings":[]}}}},{"uid":"059b7c9be76ff0be","source":"context","item":{"uri":"spotify:track:2TfSHkHiFO4gRztVIkggkE","entity_type":"track","decorations":{"identity":{"name":"Sugar, We're Goin Down"},"visual_identity":{"cover":[{"url":"https://i.scdn.co/image/ab67616d0000485171565eda831124be86c603d5","size":"small"},{"url":"https://i.scdn.co/image/ab67616d00001e0271565eda831124be86c603d5","size":"default"},{"url":"https://i.scdn.co/image/ab67616d0000b27371565eda831124be86c603d5","size":"large"},{"url":"https://i.scdn.co/image/ab67616d0000b27371565eda831124be86c603d5","size":"xlarge"}]},"parent":{"entity":{"uri":"spotify:album:5nkUSlIhtoJZMOUlB0sNCp","entity_type":"album","decorations":{"identity":{"name":"From Under The Cork Tree"}}}},"creators":[{"entity":{"uri":"spotify:artist:4UXqAaa6dQYAk18Lv7PEgX","entity_type":"artist","decorations":{"identity":{"name":"Fall Out Boy"}}}}],"playback":{"duration_ms":229000,"content_ratings":[]}}}},{"uid":"232501b0f5831387","source":"context","item":{"uri":"spotify:track:6SpLc7EXZIPpy0sVko0aoU","entity_type":"track","decorations":{"identity":{"name":"Misery Business"},"visual_identity":{"cover":[{"url":"https://i.scdn.co/image/ab67616d00004851bee754528c08d5ff6799a1eb","size":"small"},{"url":"https://i.scdn.co/image/ab67616d00001e02bee754528c08d5ff6799a1eb","size":"default"},{"url":"https://i.scdn.co/image/ab67616d0000b273bee754528c08d5ff6799a1eb","size":"large"},{"url":"https://i.scdn.co/image/ab67616d0000b273bee754528c08d5ff6799a1eb","size":"xlarge"}]},"parent":{"entity":{"uri":"spotify:album:71rziY9eLo1tA2dBMxrwhc","entity_type":"album","decorations":{"identity":{"name":"Riot!"}}}},"creators":[{"entity":{"uri":"spotify:artist:74XFHRwlV6OrjEM0A2NCMF","entity_type":"artist","decorations":{"identity":{"name":"Paramore"}}}}],"playback":{"duration_ms":212000,"content_ratings":[]}}}}]}"#;
+        match parse_event(text) {
+            Some(Event::QueueChanged { previous, upcoming }) => {
+                assert_eq!(previous.len(), 0, "previous: {previous:?}");
+                assert_eq!(upcoming.len(), 3, "upcoming count");
+                let first = &upcoming[0].item;
+                assert_eq!(first.uri, "spotify:track:4vxVFPd2rCyRcobot4utR9");
+                assert_eq!(first.entity_type, "track");
+                assert_eq!(
+                    first
+                        .decorations
+                        .identity
+                        .as_ref()
+                        .and_then(|i| i.name.as_deref()),
+                    Some("Coffee Shop Soundtrack")
+                );
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+    }
+
     #[test]
     fn entity_decorations_cover_creators_parents_and_covers() {
         let entity: Entity = serde_json::from_value(json!({
