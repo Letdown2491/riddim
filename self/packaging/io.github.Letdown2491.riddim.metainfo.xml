@@ -49,6 +49,23 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.3.0" date="2026-11-27">
+      <description>
+        <p>Search now covers songs, artists, albums, playlists, and
+        podcasts, and runs as you type. The queue reorders by dragging,
+        clears in one click, and removals and un-likes can be undone.
+        Keyboard shortcuts cover skipping, volume, mute, liking, the
+        queue, going back, and settings; the volume slider takes the
+        keyboard and the scroll wheel; and every control has a
+        screen-reader name and tooltip. The playing song is marked in
+        every list and pauses when clicked, error pages offer Try again,
+        and logging out asks first. Riddim checks GitHub for new releases.</p>
+        <p>Under the hood: an updated GPUI, sign-out that stays signed out,
+        steadier playback through brief daemon disconnects, less CPU and
+        memory while playing, the Soloist API key hidden from the process
+        list, and narrower Flatpak permissions.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-11-06">
       <description>
         <p>Playback and library grew real controls: a queue drawer that
