@@ -27,7 +27,7 @@ impl Workspace {
                         self.player
                             .update(cx, |player, cx| player.set_loading(false, cx));
                         self.action_notice =
-                            Some(format!("Track radio unavailable: {error}").into());
+                            Some(format!("Song radio unavailable: {error}").into());
                     }
                 }
                 BackendEvent::RadioStarted { request_id } => {

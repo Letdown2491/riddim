@@ -555,6 +555,65 @@ impl Spotify {
         .await
     }
 
+    pub async fn search_artists(&self, query: &str) -> Result<Vec<Artist>> {
+        match self.search(query, SearchType::Artist, None).await? {
+            Some(SearchResult::Artists(page)) => {
+                Ok(page.items.into_iter().map(convert_artist).collect())
+            }
+            Some(_) => bail!("Spotify returned an unexpected artist search result"),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn search_albums(&self, query: &str) -> Result<Vec<Album>> {
+        match self.search(query, SearchType::Album, None).await? {
+            Some(SearchResult::Albums(page)) => Ok(page
+                .items
+                .into_iter()
+                .filter_map(convert_simplified_album)
+                .collect()),
+            Some(_) => bail!("Spotify returned an unexpected album search result"),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Podcasts are licensed per country, so the search runs in the
+    /// account's market.
+    pub async fn search_shows(&self, query: &str) -> Result<Vec<Show>> {
+        match self
+            .search(query, SearchType::Show, Some(Market::FromToken))
+            .await?
+        {
+            Some(SearchResult::Shows(page)) => Ok(page
+                .items
+                .into_iter()
+                .filter_map(convert_simplified_show)
+                .collect()),
+            Some(_) => bail!("Spotify returned an unexpected podcast search result"),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// One page of search results, or `None` for a blank query.
+    async fn search(
+        &self,
+        query: &str,
+        kind: SearchType,
+        market: Option<Market>,
+    ) -> Result<Option<SearchResult>> {
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        self.gated(async {
+            Ok(Some(
+                self.client
+                    .search(query, kind, market, None, Some(10), None)
+                    .await?,
+            ))
+        })
+        .await
+    }
+
     pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
         self.gated(async {
             self.client

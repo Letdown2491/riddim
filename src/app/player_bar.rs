@@ -33,6 +33,32 @@ pub(super) struct PlayerBar {
     image_cache: Entity<image_cache::BoundedImageCache>,
     queue_open: bool,
     scrubber: scrubber::Scrubber,
+    volume_focus: FocusHandle,
+}
+
+/// A queue row being dragged to a new place. It is also its own preview:
+/// the title in a pill under the pointer.
+#[derive(Clone)]
+pub(super) struct QueueDrag {
+    from: usize,
+    title: SharedString,
+    palette: RiddimPalette,
+}
+
+impl Render for QueueDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded_lg()
+            .bg(rgb(self.palette.surface_raised))
+            .border_1()
+            .border_color(rgb(self.palette.border))
+            .shadow_lg()
+            .text_size(tokens::BODY_TEXT)
+            .text_color(rgb(self.palette.text_primary))
+            .child(self.title.clone())
+    }
 }
 
 /// Raised when the listener asks to see or hide the queue.
@@ -73,6 +99,7 @@ impl PlayerBar {
             image_cache: services::AppServices::image_cache(cx),
             queue_open: false,
             scrubber: scrubber::Scrubber::new(cx),
+            volume_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -143,10 +170,18 @@ impl PlayerBar {
         } else {
             palette.surface
         };
-        div()
-            .id(id)
+        let label = if available {
+            SharedString::from(label)
+        } else {
+            SharedString::from(format!("{label} (not available right now)"))
+        };
+        components::labelled(div().id(id), label)
             .key_context(CONTROL_KEY_CONTEXT)
-            .aria_label(label)
+            .aria_toggled(if active {
+                gpui_kit::Toggled::True
+            } else {
+                gpui_kit::Toggled::False
+            })
             .size_10()
             .flex_none()
             .rounded_full()
@@ -407,42 +442,62 @@ impl PlayerBar {
                                 |player, cx| player.set_shuffle(!player.shuffle(), cx),
                             ))
                             .child(
-                                components::icon_button(palette, "previous", RiddimIcon::SkipBack)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                components::icon_button(
+                                    palette,
+                                    "previous",
+                                    RiddimIcon::SkipBack,
+                                    "Previous",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.player.update(cx, |player, cx| player.previous(cx));
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                components::filled_button(palette, "play-toggle")
-                                    .size_10()
-                                    .rounded_full()
-                                    .bg(rgb(palette.text_primary))
-                                    .child(if loading {
-                                        Spinner::new()
-                                            .color(rgb(palette.on_accent).into())
-                                            .into_any_element()
-                                    } else {
-                                        components::icon(
-                                            if playing {
-                                                RiddimIcon::Pause
-                                            } else {
-                                                RiddimIcon::Play
-                                            },
-                                            tokens::PLAYBACK_ICON,
-                                            palette.on_accent,
-                                        )
+                                components::labelled(
+                                    components::filled_button(palette, "play-toggle"),
+                                    if playing { "Pause" } else { "Play" },
+                                )
+                                .aria_keyshortcuts("Space")
+                                .size_10()
+                                .rounded_full()
+                                .bg(rgb(palette.text_primary))
+                                .child(if loading {
+                                    Spinner::new()
+                                        .color(rgb(palette.on_accent).into())
                                         .into_any_element()
-                                    })
-                                    .test_support()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                } else {
+                                    components::icon(
+                                        if playing {
+                                            RiddimIcon::Pause
+                                        } else {
+                                            RiddimIcon::Play
+                                        },
+                                        tokens::PLAYBACK_ICON,
+                                        palette.on_accent,
+                                    )
+                                    .into_any_element()
+                                })
+                                .test_support()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.player.update(cx, |player, cx| player.toggle(cx));
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                components::icon_button(palette, "next", RiddimIcon::SkipForward)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                components::icon_button(
+                                    palette,
+                                    "next",
+                                    RiddimIcon::SkipForward,
+                                    "Next",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.player.update(cx, |player, cx| player.next(cx));
-                                    })),
+                                    },
+                                )),
                             )
                             .child(self.mode_button(
                                 palette,
@@ -452,7 +507,11 @@ impl PlayerBar {
                                 } else {
                                     RiddimIcon::Repeat
                                 },
-                                "Repeat",
+                                match repeat {
+                                    soloist::RepeatMode::Off => "Repeat",
+                                    soloist::RepeatMode::Context => "Repeat: all",
+                                    soloist::RepeatMode::Track => "Repeat: this track",
+                                },
                                 can_repeat,
                                 repeat != soloist::RepeatMode::Off,
                                 cx,
@@ -497,20 +556,45 @@ impl PlayerBar {
                     .gap_2()
                     .child(self.queue_button(palette, window, cx))
                     .child(
-                        components::icon_button(palette, "volume", volume_icon)
-                            .test_support()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.player.update(cx, |player, cx| player.toggle_mute(cx));
-                            })),
+                        components::icon_button(
+                            palette,
+                            "volume",
+                            volume_icon,
+                            if volume == 0. { "Unmute" } else { "Mute" },
+                        )
+                        // In the compact bar the slider is gone, so the
+                        // wheel over the speaker is how the pointer sets
+                        // the level.
+                        .on_scroll(cx.listener(Self::scroll_volume))
+                        .test_support()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.player.update(cx, |player, cx| player.toggle_mute(cx));
+                        })),
                     )
                     .when(!compact, |controls| {
                         controls.child(
                             div()
                                 .id("volume-slider")
+                                .test_support()
+                                .track_focus(&self.volume_focus)
+                                .key_context(VOLUME_KEY_CONTEXT)
+                                .role(gpui_kit::Role::Slider)
+                                .aria_label("Volume")
+                                .aria_orientation(gpui_kit::Orientation::Horizontal)
+                                .aria_min_numeric_value(0.)
+                                .aria_max_numeric_value(100.)
+                                .aria_numeric_value(f64::from((volume * 100.).round()))
+                                .aria_value(format!("{}%", (volume * 100.).round()))
                                 .w(VOLUME_SLIDER_WIDTH)
                                 .h_6()
+                                .rounded_full()
                                 .flex()
                                 .items_center()
+                                .when(
+                                    components::is_focus_visible(&self.volume_focus, window),
+                                    |slider| slider.shadow(components::inset_focus_ring(palette)),
+                                )
+                                .on_scroll(cx.listener(Self::scroll_volume))
                                 .on_mouse_down(
                                     gpui_kit::MouseButton::Left,
                                     cx.listener(
@@ -625,6 +709,7 @@ impl QueueDrawer {
         let player = self.player.read(cx);
         let queue = player.queue().clone();
         let queue_count = queue.len();
+        let daemon_owned = player.queue_daemon_owned();
         let context_offset = usize::from(player.now_playing().is_some());
         let playback_context = player.context().clone();
         let now_playing = player.now_playing().cloned();
@@ -669,12 +754,17 @@ impl QueueDrawer {
                             .child("Queue"),
                     )
                     .child(
-                        components::icon_button(palette, "close-queue", RiddimIcon::Close)
-                            .test_support()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu_open = None;
-                                cx.emit(CloseQueue)
-                            })),
+                        components::icon_button(
+                            palette,
+                            "close-queue",
+                            RiddimIcon::Close,
+                            "Close queue",
+                        )
+                        .test_support()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = None;
+                            cx.emit(CloseQueue)
+                        })),
                     ),
             )
             .child(components::section_label(palette, "Now playing"))
@@ -697,7 +787,29 @@ impl QueueDrawer {
                     }),
             )
             .child(div().h_6())
-            .child(components::section_label(palette, "Next"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(components::section_label(palette, "Next"))
+                    .when(queue_count > 0 && !daemon_owned, |header| {
+                        header.child(
+                            components::flush_button(palette, "clear-queue")
+                                .test_support()
+                                .h_7()
+                                .px_2()
+                                .rounded_lg()
+                                .text_size(tokens::BODY_TEXT)
+                                .text_color(rgb(palette.text))
+                                .child("Clear")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_open = None;
+                                    this.player.update(cx, |player, cx| player.clear_queue(cx));
+                                })),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("queue-scroll")
@@ -827,35 +939,47 @@ impl QueueDrawer {
                 let like_track = track.clone();
                 row.child(
                     div().size(QUEUE_ACTIONS_SIZE).flex_none().child(
-                        components::button(palette, like_id)
-                            .test_support()
-                            .size(QUEUE_ACTIONS_SIZE)
-                            .rounded_full()
-                            .hover(|style| style.bg(rgb(palette.control)))
-                            .active(|style| style.bg(rgb(palette.control_hover)))
-                            .child(components::icon(
-                                if liked {
-                                    RiddimIcon::HeartFilled
-                                } else {
-                                    RiddimIcon::Heart
-                                },
-                                tokens::CONTROL_ICON,
-                                if liked {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_muted
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                // The heart is not the row: starting the
-                                // track underneath would be a surprise.
-                                cx.stop_propagation();
-                                this.menu_open = None;
-                                this.library.update(cx, |library, cx| {
-                                    library.set_track_liked(like_track.clone(), !liked, cx)
-                                });
-                                cx.notify();
-                            })),
+                        components::labelled(
+                            components::button(palette, like_id),
+                            if liked {
+                                "Remove from Liked Songs"
+                            } else {
+                                "Add to Liked Songs"
+                            },
+                        )
+                        .aria_toggled(if liked {
+                            gpui_kit::Toggled::True
+                        } else {
+                            gpui_kit::Toggled::False
+                        })
+                        .test_support()
+                        .size(QUEUE_ACTIONS_SIZE)
+                        .rounded_full()
+                        .hover(|style| style.bg(rgb(palette.control)))
+                        .active(|style| style.bg(rgb(palette.control_hover)))
+                        .child(components::icon(
+                            if liked {
+                                RiddimIcon::HeartFilled
+                            } else {
+                                RiddimIcon::Heart
+                            },
+                            tokens::CONTROL_ICON,
+                            if liked {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            },
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // The heart is not the row: starting the
+                            // track underneath would be a surprise.
+                            cx.stop_propagation();
+                            this.menu_open = None;
+                            this.library.update(cx, |library, cx| {
+                                library.set_track_liked(like_track.clone(), !liked, cx)
+                            });
+                            cx.notify();
+                        })),
                     ),
                 )
             })
@@ -885,6 +1009,12 @@ impl QueueDrawer {
             .map(IntoElement::into_any_element);
         let source_id = track.source_id.clone();
         let rem_size = window.rem_size();
+        let movable = !self.player.read(cx).queue_daemon_owned();
+        let drag = QueueDrag {
+            from: index,
+            title: track.title.clone(),
+            palette,
+        };
 
         self.row(
             palette,
@@ -895,44 +1025,62 @@ impl QueueDrawer {
             cx,
         )
         .group(row_group.clone())
+        // Drag a row onto another to move it there. The daemon's own queue
+        // (a playing playlist) takes no reorders, so its rows do not drag.
+        .when(movable, |row| {
+            row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .drag_over::<QueueDrag>(move |style, _, _, _| {
+                    style.border_t_2().border_color(rgb(palette.focus_ring))
+                })
+                .on_drop(cx.listener(move |this, drag: &QueueDrag, _, cx| {
+                    this.menu_open = None;
+                    this.player.update(cx, |player, cx| {
+                        player.move_queue_track_to(drag.from, index, cx)
+                    });
+                }))
+        })
         .child(
             div()
                 .relative()
                 .size(QUEUE_ACTIONS_SIZE)
                 .flex_none()
                 .child(
-                    components::button(palette, ("queue-actions", index))
-                        .test_support()
-                        .size(QUEUE_ACTIONS_SIZE)
-                        .rounded_full()
-                        .hover(|style| style.bg(rgb(palette.control)))
-                        .active(|style| style.bg(rgb(palette.control_hover)))
-                        .when(menu_open, |button| button.bg(rgb(palette.control)))
-                        .when(!menu_open, |button| {
-                            button
-                                // Hidden with opacity rather than
-                                // visibility, which would take the button
-                                // off the tab ring entirely; keyboard
-                                // focus then reveals it the way a
-                                // pointer's hover does.
-                                .opacity(0.)
-                                .group_hover(row_group, |style| style.opacity(1.))
-                                .focus_visible(|style| style.opacity(1.))
-                        })
-                        .child(components::icon(
-                            RiddimIcon::More,
-                            tokens::CONTROL_ICON,
-                            palette.text_primary,
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.menu_open = if menu_open {
-                                None
-                            } else {
-                                Some((source_id.clone(), index))
-                            };
-                            cx.notify();
-                        })),
+                    components::labelled(
+                        components::button(palette, ("queue-actions", index)),
+                        "More actions",
+                    )
+                    .aria_expanded(menu_open)
+                    .test_support()
+                    .size(QUEUE_ACTIONS_SIZE)
+                    .rounded_full()
+                    .hover(|style| style.bg(rgb(palette.control)))
+                    .active(|style| style.bg(rgb(palette.control_hover)))
+                    .when(menu_open, |button| button.bg(rgb(palette.control)))
+                    .when(!menu_open, |button| {
+                        button
+                            // Hidden with opacity rather than
+                            // visibility, which would take the button
+                            // off the tab ring entirely; keyboard
+                            // focus then reveals it the way a
+                            // pointer's hover does.
+                            .opacity(0.)
+                            .group_hover(row_group, |style| style.opacity(1.))
+                            .focus_visible(|style| style.opacity(1.))
+                    })
+                    .child(components::icon(
+                        RiddimIcon::More,
+                        tokens::CONTROL_ICON,
+                        palette.text_primary,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.menu_open = if menu_open {
+                            None
+                        } else {
+                            Some((source_id.clone(), index))
+                        };
+                        cx.notify();
+                    })),
                 )
                 .when_some(menu, |anchor, menu| {
                     let menu_offset = point(
@@ -1074,6 +1222,22 @@ impl Render for QueueDrawer {
 }
 
 impl PlayerBar {
+    /// One volume step per wheel notch, up for louder. Touchpads report
+    /// pixels, so those are summed into notches of about one line.
+    fn scroll_volume(
+        &mut self,
+        event: &gpui_kit::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        let steps = (f32::from(delta) / f32::from(window.line_height())).round();
+        if steps != 0. {
+            self.player
+                .update(cx, |player, cx| player.step_volume(steps * VOLUME_STEP, cx));
+        }
+    }
+
     /// Abandons an in-flight scrub. The seek commits on release, so a cancelled
     /// gesture never moved playback and has nothing to undo. Reports whether
     /// there was one, so Escape does not also close an overlay behind it.

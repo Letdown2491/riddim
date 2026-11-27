@@ -88,6 +88,8 @@ pub(super) struct TrackRow {
     image_cache: Entity<image_cache::BoundedImageCache>,
     compact: bool,
     current: bool,
+    /// The current track is playing rather than paused.
+    playing: bool,
     menu_open: bool,
     /// Rendered beside the actions button while the menu is open.
     menu: Option<AnyElement>,
@@ -115,6 +117,7 @@ impl TrackRow {
             image_cache,
             compact: false,
             current: false,
+            playing: false,
             menu_open: false,
             menu: None,
             liked: None,
@@ -129,10 +132,11 @@ impl TrackRow {
         self
     }
 
-    /// Marks the row as the track currently playing, which also stops it
-    /// responding to clicks.
-    pub(super) fn current(mut self, current: bool) -> Self {
+    /// Marks the row as the current track, and says whether it is playing.
+    /// Activating the current row pauses or resumes it.
+    pub(super) fn current(mut self, current: bool, playing: bool) -> Self {
         self.current = current;
+        self.playing = current && playing;
         self
     }
 
@@ -195,15 +199,16 @@ impl RenderOnce for TrackRow {
             } else {
                 palette.surface
             }))
-            .hover(|style| style.bg(rgb(palette.surface_hover)))
-            .child(
-                div()
-                    .w(INDEX_COLUMN_WIDTH)
-                    .flex_none()
-                    .text_size(tokens::BODY_TEXT)
-                    .text_color(rgb(palette.text_muted))
-                    .child((index + 1).to_string()),
-            )
+            // The current row keeps its fill under the pointer: it is the
+            // only thing marking it as the one playing.
+            .hover(|style| {
+                style.bg(rgb(if self.current {
+                    palette.selection
+                } else {
+                    palette.surface_hover
+                }))
+            })
+            .child(self.index_cell(row_group.clone()))
             .child(
                 div()
                     .flex_1()
@@ -274,34 +279,49 @@ impl RenderOnce for TrackRow {
                         .items_center()
                         .justify_center()
                         .child(
-                            components::button(palette, ("track-like", index))
-                                .test_support()
-                                .rounded_full()
-                                .hover(|style| style.bg(rgb(palette.control)))
-                                .active(|style| style.bg(rgb(palette.control_hover)))
-                                // Always on screen: a filled heart records
-                                // the save, an outline one invites it —
-                                // hidden hearts teach nobody the column
-                                // exists.
-                                .child(components::icon(
-                                    if liked {
-                                        RiddimIcon::HeartFilled
-                                    } else {
-                                        RiddimIcon::Heart
-                                    },
-                                    tokens::CONTROL_ICON,
-                                    if liked {
-                                        palette.text_primary
-                                    } else {
-                                        palette.text_muted
-                                    },
-                                ))
-                                .when_some(self.on_toggle_like, |button, handler| {
+                            components::labelled(
+                                components::button(palette, ("track-like", index)),
+                                if liked {
+                                    "Remove from Liked Songs"
+                                } else {
+                                    "Add to Liked Songs"
+                                },
+                            )
+                            .aria_toggled(if liked {
+                                gpui_kit::Toggled::True
+                            } else {
+                                gpui_kit::Toggled::False
+                            })
+                            .test_support()
+                            .rounded_full()
+                            .hover(|style| style.bg(rgb(palette.control)))
+                            .active(|style| style.bg(rgb(palette.control_hover)))
+                            // Always on screen: a filled heart records
+                            // the save, an outline one invites it —
+                            // hidden hearts teach nobody the column
+                            // exists.
+                            .child(components::icon(
+                                if liked {
+                                    RiddimIcon::HeartFilled
+                                } else {
+                                    RiddimIcon::Heart
+                                },
+                                tokens::CONTROL_ICON,
+                                if liked {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .when_some(
+                                self.on_toggle_like,
+                                |button, handler| {
                                     button.on_click(move |event, window, cx| {
                                         cx.stop_propagation();
                                         handler(event, window, cx);
                                     })
-                                }),
+                                },
+                            ),
                         ),
                 )
             })
@@ -311,35 +331,42 @@ impl RenderOnce for TrackRow {
                     .size(ACTIONS_COLUMN_WIDTH)
                     .flex_none()
                     .child(
-                        components::button(palette, ("track-actions", index))
-                            .test_support()
-                            .size(ACTIONS_COLUMN_WIDTH)
-                            .rounded_full()
-                            .hover(|style| style.bg(rgb(palette.control)))
-                            .active(|style| style.bg(rgb(palette.control_hover)))
-                            .when(self.menu_open, |button| button.bg(rgb(palette.control)))
-                            .when(!self.menu_open, |button| {
-                                button
-                                    // Hidden with opacity rather than
-                                    // visibility, which would take the button
-                                    // off the tab ring entirely; keyboard
-                                    // focus then reveals it the way a
-                                    // pointer's hover does.
-                                    .opacity(0.)
-                                    .group_hover(row_group, |style| style.opacity(1.))
-                                    .focus_visible(|style| style.opacity(1.))
-                            })
-                            .child(components::icon(
-                                RiddimIcon::More,
-                                tokens::CONTROL_ICON,
-                                palette.text_primary,
-                            ))
-                            .when_some(self.on_toggle_menu, |button, handler| {
+                        components::labelled(
+                            components::button(palette, ("track-actions", index)),
+                            "More actions",
+                        )
+                        .aria_expanded(self.menu_open)
+                        .test_support()
+                        .size(ACTIONS_COLUMN_WIDTH)
+                        .rounded_full()
+                        .hover(|style| style.bg(rgb(palette.control)))
+                        .active(|style| style.bg(rgb(palette.control_hover)))
+                        .when(self.menu_open, |button| button.bg(rgb(palette.control)))
+                        .when(!self.menu_open, |button| {
+                            button
+                                // Hidden with opacity rather than
+                                // visibility, which would take the button
+                                // off the tab ring entirely; keyboard
+                                // focus then reveals it the way a
+                                // pointer's hover does.
+                                .opacity(0.)
+                                .group_hover(row_group, |style| style.opacity(1.))
+                                .focus_visible(|style| style.opacity(1.))
+                        })
+                        .child(components::icon(
+                            RiddimIcon::More,
+                            tokens::CONTROL_ICON,
+                            palette.text_primary,
+                        ))
+                        .when_some(
+                            self.on_toggle_menu,
+                            |button, handler| {
                                 button.on_click(move |event, window, cx| {
                                     cx.stop_propagation();
                                     handler(event, window, cx);
                                 })
-                            }),
+                            },
+                        ),
                     )
                     .when_some(self.menu, |anchor, menu| {
                         let menu_offset = point(
@@ -356,9 +383,69 @@ impl RenderOnce for TrackRow {
                         ))
                     }),
             )
-            .when_some(self.on_play.filter(|_| !self.current), |row, handler| {
-                row.on_click(handler)
-            })
+            .when_some(self.on_play, |row, handler| row.on_click(handler))
+    }
+}
+
+impl TrackRow {
+    /// The track number, or a speaker on the current track. Under the
+    /// pointer it turns into the glyph for what a click does: play, or pause
+    /// for the track that is playing.
+    fn index_cell(&self, row_group: SharedString) -> Div {
+        let palette = self.palette;
+        let resting = if self.current {
+            components::icon(
+                if self.playing {
+                    RiddimIcon::Speaker
+                } else {
+                    RiddimIcon::Pause
+                },
+                tokens::CONTROL_ICON,
+                palette.text_primary,
+            )
+            .into_any_element()
+        } else {
+            div()
+                .text_size(tokens::BODY_TEXT)
+                .text_color(rgb(palette.text_muted))
+                .child((self.index + 1).to_string())
+                .into_any_element()
+        };
+        let hover_glyph = if self.playing {
+            RiddimIcon::Pause
+        } else {
+            RiddimIcon::Play
+        };
+        div()
+            .relative()
+            .w(INDEX_COLUMN_WIDTH)
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .group_hover(row_group.clone(), |style| style.opacity(0.))
+                    .child(resting),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .opacity(0.)
+                    .group_hover(row_group, |style| style.opacity(1.))
+                    .child(components::icon(
+                        hover_glyph,
+                        tokens::CONTROL_ICON,
+                        palette.text_primary,
+                    )),
+            )
     }
 }
 
@@ -442,18 +529,19 @@ impl RenderOnce for ShowRow {
             ))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_start()
                     .child(
-                        div()
+                        ellipsized_line()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
                             .child(self.show.name.clone()),
                     )
                     .child(
-                        div()
+                        ellipsized_line()
                             .text_xs()
                             .text_color(rgb(palette.text_muted))
                             .child(detail),
@@ -518,8 +606,9 @@ impl RenderOnce for PlaylistRow {
         )
         .into();
         let detail = format!(
-            "{} tracks · {}",
-            self.playlist.track_count, self.playlist.owner
+            "{} · {}",
+            count_label(self.playlist.track_count as usize, "song", "songs"),
+            self.playlist.owner
         );
         components::button(palette, ("spotify-playlist", self.index))
             .test_support()
@@ -547,24 +636,24 @@ impl RenderOnce for PlaylistRow {
             ))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .items_start()
                     .child(
-                        div()
+                        ellipsized_line()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
                             .child(self.playlist.name.clone()),
                     )
                     .child(
-                        div()
+                        ellipsized_line()
                             .text_xs()
                             .text_color(rgb(palette.text_muted))
                             .child(detail),
                     ),
             )
-            .child(div().flex_1())
             .child(
                 components::icon_button_sized(
                     palette,
@@ -573,6 +662,11 @@ impl RenderOnce for PlaylistRow {
                         RiddimIcon::Pause
                     } else {
                         RiddimIcon::Play
+                    },
+                    if self.playing {
+                        format!("Pause {}", self.playlist.name)
+                    } else {
+                        format!("Play {}", self.playlist.name)
                     },
                     tokens::CONTROL_ICON,
                 )
@@ -593,6 +687,86 @@ impl RenderOnce for PlaylistRow {
                         handler(event, window, cx);
                     })
                 }),
+            )
+            .when_some(self.on_open, |row, handler| row.on_click(handler))
+    }
+}
+
+/// One search result that opens a page: an artist, album, or podcast.
+#[derive(IntoElement)]
+pub(super) struct ResultRow {
+    index: usize,
+    item: track_list::ResultItem,
+    palette: RiddimPalette,
+    image_cache: Entity<image_cache::BoundedImageCache>,
+    on_open: Option<RowCallback>,
+}
+
+impl ResultRow {
+    pub(super) fn new(
+        index: usize,
+        item: track_list::ResultItem,
+        palette: RiddimPalette,
+        image_cache: Entity<image_cache::BoundedImageCache>,
+    ) -> Self {
+        Self {
+            index,
+            item,
+            palette,
+            image_cache,
+            on_open: None,
+        }
+    }
+
+    pub(super) fn on_open(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for ResultRow {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let palette = self.palette;
+        components::button(palette, ("search-result", self.index))
+            .test_support()
+            .w_full()
+            .h(tokens::PLAYLIST_ROW_HEIGHT)
+            .px_3()
+            .justify_start()
+            .gap_3p5()
+            .rounded_none()
+            .border_t_1()
+            .border_color(rgb(palette.border))
+            .hover(|style| style.bg(rgb(palette.surface_hover)))
+            .child(components::artwork(
+                palette,
+                &self.image_cache,
+                self.item.artwork_url.as_deref(),
+                tokens::PLAYLIST_ROW_ARTWORK,
+                self.item.fallback_icon,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        ellipsized_line()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child(self.item.name),
+                    )
+                    .child(
+                        ellipsized_line()
+                            .text_xs()
+                            .text_color(rgb(palette.text_muted))
+                            .child(self.item.detail),
+                    ),
             )
             .when_some(self.on_open, |row, handler| row.on_click(handler))
     }

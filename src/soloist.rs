@@ -13,10 +13,12 @@
 //! URL is unversioned and updated in place), so TLS is the only integrity
 //! control; the smoke check proves the binary executes, not where it came
 //! from. Two further limitations are inherent to the daemon's CLI, not
-//! riddim: the API key can only be passed as a command-line argument
-//! (readable via `/proc/<pid>/cmdline` by other processes of the same user),
-//! and the WebSocket API has no authentication. Local same-user processes
-//! are therefore within the trust boundary. Revisit all three if Spotify
+//! riddim: the API key can only be passed as a command-line argument, and
+//! the WebSocket API has no authentication. `/proc/<pid>/cmdline` is
+//! readable by every local user, so once the daemon is up riddim overwrites
+//! the key in the child's argument memory (see [`scrub_argument`]). That
+//! leaves it visible only for the second or so of startup. Local same-user
+//! processes stay within the trust boundary. Revisit all three if Spotify
 //! ever ships signed manifests or auth options.
 //!
 //! [Soloist]: https://developer.spotify.com/documentation/soloist
@@ -136,9 +138,9 @@ impl Daemon {
             .arg("--device-name")
             .arg("Riddim")
             // The daemon's CLI accepts the API key only as an argument; no
-            // environment-variable or stdin path exists. This exposes the
-            // key via /proc/<pid>/cmdline to other same-user processes, an
-            // accepted daemon limitation (see the module trust model).
+            // environment-variable, file, or stdin path exists. It is
+            // scrubbed from the process's arguments once the daemon is up
+            // (see the module trust model).
             .arg("--api-key")
             .arg(&self.api_key)
             // Port 0 lets the OS pick a free port; the daemon writes the real
@@ -183,6 +185,7 @@ impl Daemon {
         loop {
             if self.endpoint_files().is_some() {
                 self.restrict_endpoint_files();
+                self.scrub_api_key();
                 return Ok(());
             }
             if let Some(status) = self.try_wait_child().await? {
@@ -217,6 +220,18 @@ impl Daemon {
                 permissions.set_mode(0o600);
                 let _ = std::fs::set_permissions(&path, permissions);
             }
+        }
+    }
+
+    /// Hides the API key from the spawned daemon's command line. The daemon
+    /// parsed its arguments long before it published an endpoint, so the
+    /// argument memory is no longer read.
+    fn scrub_api_key(&self) {
+        let Some(pid) = self.child.as_ref().and_then(Child::id) else {
+            return;
+        };
+        if let Err(error) = scrub_argument(pid, &self.api_key) {
+            log::warn!("soloist: could not hide the API key from the process list: {error:#}");
         }
     }
 
@@ -1225,8 +1240,99 @@ pub fn clear_daemon_data() -> Result<()> {
     }
 }
 
+/// Overwrites the argument equal to `secret` in a child process's argument
+/// memory, which is what `/proc/<pid>/cmdline` shows. The parent may write
+/// its child's memory through `/proc/<pid>/mem` under the default Yama
+/// ptrace scope; the arguments keep their length, so nothing shifts.
+fn scrub_argument(pid: u32, secret: &str) -> Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .context("could not read the daemon's process status")?;
+    let (start, end) = argument_span(&stat).context("unexpected /proc stat format")?;
+    let mem = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/proc/{pid}/mem"))
+        .context("could not open the daemon's memory")?;
+    let mut arguments = vec![0; usize::try_from(end - start)?];
+    mem.read_exact_at(&mut arguments, start)
+        .context("could not read the daemon's arguments")?;
+    let offset = find_argument(&arguments, secret.as_bytes())
+        .context("the API key is not among the daemon's arguments")?;
+    mem.write_all_at(&vec![b'*'; secret.len()], start + offset as u64)
+        .context("could not overwrite the daemon's arguments")?;
+    Ok(())
+}
+
+/// `arg_start` and `arg_end` from a `/proc/<pid>/stat` line: fields 48 and
+/// 49. The command name (field 2) is parenthesised and may contain spaces, so
+/// counting starts after its closing parenthesis, at field 3.
+fn argument_span(stat: &str) -> Option<(u64, u64)> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace().skip(48 - 3);
+    let start = fields.next()?.parse().ok()?;
+    let end = fields.next()?.parse().ok()?;
+    (start != 0 && end > start).then_some((start, end))
+}
+
+/// The offset of the NUL-separated argument exactly equal to `secret`.
+fn find_argument(arguments: &[u8], secret: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for argument in arguments.split(|&byte| byte == 0) {
+        if !secret.is_empty() && argument == secret {
+            return Some(offset);
+        }
+        offset += argument.len() + 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_argument_matches_whole_arguments_only() {
+        let arguments = b"soloist\0--api-key\0spak_abc\0--ws\x00127.0.0.1:0\0";
+        assert_eq!(find_argument(arguments, b"spak_abc"), Some(18));
+        assert_eq!(find_argument(arguments, b"spak"), None);
+        assert_eq!(find_argument(arguments, b""), None);
+    }
+
+    #[test]
+    fn argument_span_reads_fields_48_and_49_past_a_spaced_name() {
+        let mut fields: Vec<String> = (3..=52).map(|n| n.to_string()).collect();
+        fields[48 - 3] = "1000".into();
+        fields[49 - 3] = "1040".into();
+        let stat = format!("42 (so list) {}", fields.join(" "));
+        assert_eq!(argument_span(&stat), Some((1000, 1040)));
+    }
+
+    #[test]
+    fn scrubbing_a_real_child_hides_its_argument() {
+        let mut child = std::process::Command::new("sleep")
+            .args(["30", "secret-token-for-test"])
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        // Until the child execs, its arguments are still the test runner's.
+        let exec_deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|cmdline| cmdline.starts_with(b"sleep\0"))
+        {
+            assert!(Instant::now() < exec_deadline, "sleep never started");
+            std::thread::yield_now();
+        }
+        scrub_argument(pid, "secret-token-for-test").expect("scrub");
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let expected = format!(
+            "sleep\x0030\0{}\0",
+            "*".repeat("secret-token-for-test".len())
+        );
+        assert_eq!(cmdline, expected.as_bytes());
+    }
+
     use super::*;
 
     #[test]

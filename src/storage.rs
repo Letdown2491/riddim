@@ -29,6 +29,8 @@ pub struct AppPreferences {
     pub sidebar_collapsed: bool,
     pub theme: ThemePreference,
     pub autoplay: bool,
+    /// Whether riddim looks for a newer release on its own.
+    pub update_checks: bool,
     /// The mixer volume the listener left behind, as a 0..1 fraction.
     pub volume: f32,
 }
@@ -40,6 +42,7 @@ impl Default for AppPreferences {
             theme: ThemePreference::default(),
             // Autoplay is on unless the listener turned it off.
             autoplay: true,
+            update_checks: true,
             volume: 0.72,
         }
     }
@@ -221,6 +224,7 @@ impl Store {
             _ => ThemePreference::System,
         };
         let autoplay = self.preference("autoplay")?.as_deref() != Some("false");
+        let update_checks = self.preference("update_checks")?.as_deref() != Some("false");
         let volume = self
             .preference("volume")?
             .and_then(|value| value.parse::<f32>().ok())
@@ -230,6 +234,7 @@ impl Store {
             sidebar_collapsed,
             theme,
             autoplay,
+            update_checks,
             volume,
         })
     }
@@ -240,6 +245,10 @@ impl Store {
 
     pub fn set_autoplay(&mut self, autoplay: bool) -> Result<()> {
         self.set_preference("autoplay", if autoplay { "true" } else { "false" })
+    }
+
+    pub fn set_update_checks(&mut self, enabled: bool) -> Result<()> {
+        self.set_preference("update_checks", if enabled { "true" } else { "false" })
     }
 
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool) -> Result<()> {
@@ -669,6 +678,7 @@ mod tests {
         store.set_sidebar_collapsed(true).unwrap();
         store.set_theme_preference(ThemePreference::Dark).unwrap();
         store.set_autoplay(false).unwrap();
+        store.set_update_checks(false).unwrap();
         store.set_volume_preference(0.4).unwrap();
         assert_eq!(
             store.preferences().unwrap(),
@@ -676,6 +686,7 @@ mod tests {
                 sidebar_collapsed: true,
                 theme: ThemePreference::Dark,
                 autoplay: false,
+                update_checks: false,
                 volume: 0.4,
             }
         );

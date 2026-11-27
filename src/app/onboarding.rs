@@ -44,8 +44,11 @@ impl Onboarding {
                 _ => {}
             },
         );
-        let soloist_api_key_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Soloist API key (spak_…)"));
+        let soloist_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Soloist API key (spak_…)")
+                .masked(true)
+        });
         let api_key_subscription = cx.subscribe_in(
             &soloist_api_key_input,
             window,
@@ -245,7 +248,7 @@ impl Onboarding {
                     .line_height(relative(1.55))
                     .text_color(rgb(palette.text_muted))
                     .child(
-                        "Use a Spotify developer app you control. Riddim stores only its public Client ID.",
+                        "Use a Spotify developer app you control. No client secret, and no Spotify password.",
                     ),
             )
             .when(show_configuration, |rail| {
@@ -254,7 +257,7 @@ impl Onboarding {
                         .mt_3()
                         .text_size(tokens::CAPTION_TEXT)
                         .text_color(rgb(palette.text_muted))
-                        .child("No client secret needed. Tokens stay in Keychain."),
+                        .child("Your sign-in and Soloist API key stay in the system keyring."),
                 )
             })
             .child(div().flex_1())
@@ -360,7 +363,6 @@ impl Onboarding {
     fn spotify_setup_form(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let palette = appearance::Appearance::palette(cx);
         let error = self.session.read(cx).setup_error().cloned();
-        let has_error = error.is_some();
         div()
             .flex_1()
             .w_full()
@@ -425,6 +427,7 @@ impl Onboarding {
                                         components::icon_button_sized(appearance::Appearance::palette(cx),
                                             "copy-spotify-redirect",
                                             RiddimIcon::Copy,
+                                            "Copy redirect URI",
                                             tokens::FIELD_ICON,
                                         )
                                             .size_9()
@@ -452,9 +455,9 @@ impl Onboarding {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Self::onboarding_step_title(palette, "Add your Client ID"))
+                            .child(Self::onboarding_step_title(palette, "Add your Client ID and Soloist key"))
                             .child(Self::onboarding_detail(palette,
-                                "Copy it from Basic Information in your Spotify app.",
+                                "Both come from your Spotify app: the Client ID from Basic Information, the Soloist API key from Web Playback.",
                             ))
                             .child(
                                 div()
@@ -491,19 +494,16 @@ impl Onboarding {
                                         .child(error),
                                 )
                             })
-                            .when(!has_error, |form| {
-                                form.child(
+                            .child(
                                     div()
                                         .mt_2()
                                         .text_xs()
                                         .text_color(rgb(palette.text_muted))
                                         .child(
-                                            "Client IDs are public. Never enter your client secret. \
-                                             The Soloist API key powers playback; generate it under \
-                                             Web Playback in the same dashboard.",
+                                            "Client IDs are public, so never enter your client secret \
+                                             here. The Soloist API key powers playback.",
                                         ),
                                 )
-                            })
                             .child(
                                 div()
                                     .mt_4()
@@ -550,6 +550,7 @@ impl Onboarding {
             .child(
                 Input::new(&self.soloist_api_key_input)
                     .id("soloist-api-key-input")
+                    .mask_toggle()
                     .appearance(false)
                     .bordered(false)
                     .focus_bordered(false)

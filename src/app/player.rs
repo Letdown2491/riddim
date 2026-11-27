@@ -30,6 +30,17 @@ pub(super) struct PlaybackUnavailable;
 
 impl EventEmitter<PlaybackUnavailable> for Player {}
 
+/// A queue edit the listener may want to take back.
+pub(super) enum QueueEdit {
+    Removed {
+        index: usize,
+        track: Box<model::Track>,
+    },
+    Cleared(Vec<model::Track>),
+}
+
+impl EventEmitter<QueueEdit> for Player {}
+
 /// Where a just-queued track was placed, so the queue drawer can bring it
 /// into view once the backend reports the updated context.
 #[derive(Clone, Copy)]
@@ -395,7 +406,55 @@ impl Player {
     }
 
     pub(super) fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        self.deliver(BackendCommand::RemoveFromQueue { index }, cx)
+        let track = self.queue.get(index).cloned();
+        let delivered = self.deliver(BackendCommand::RemoveFromQueue { index }, cx);
+        if let Some(track) = track.filter(|_| delivered) {
+            cx.emit(QueueEdit::Removed {
+                index,
+                track: Box::new(track),
+            });
+        }
+        delivered
+    }
+
+    pub(super) fn restore_queue_track(
+        &mut self,
+        index: usize,
+        track: model::Track,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.deliver(BackendCommand::RestoreQueueTrack { index, track }, cx)
+    }
+
+    /// Drops everything after the playing track.
+    pub(super) fn clear_queue(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        let dropped = self.queue.to_vec();
+        let delivered = self.deliver(BackendCommand::ClearQueue, cx);
+        if delivered {
+            cx.emit(QueueEdit::Cleared(dropped));
+        }
+        delivered
+    }
+
+    pub(super) fn restore_queue(
+        &mut self,
+        tracks: Vec<model::Track>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.deliver(BackendCommand::RestoreQueue(tracks), cx)
+    }
+
+    /// Moves the upcoming track at `from` to `to`, both drawer positions.
+    pub(super) fn move_queue_track_to(
+        &mut self,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        from != to && self.deliver(BackendCommand::MoveQueueTrack { from, to }, cx)
     }
 
     pub(super) fn move_queue_track(
@@ -439,6 +498,22 @@ impl Player {
         }
         self.deliver(BackendCommand::SetVolume(self.volume), cx);
         self.deliver(BackendCommand::SetVolumePreference(self.volume), cx);
+        cx.notify();
+    }
+
+    /// Moves the volume by `delta` (a fraction of full scale), for the
+    /// keyboard and the scroll wheel.
+    pub(super) fn step_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let volume = (self.volume + delta).clamp(0., 1.);
+        if volume == self.volume {
+            return;
+        }
+        self.volume = volume;
+        if volume > 0. {
+            self.volume_before_mute = volume;
+        }
+        self.deliver(BackendCommand::SetVolume(volume), cx);
+        self.deliver(BackendCommand::SetVolumePreference(volume), cx);
         cx.notify();
     }
 

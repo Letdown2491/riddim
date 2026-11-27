@@ -56,7 +56,16 @@ actions!(
         SeekBackwardLarge,
         SeekForwardLarge,
         SeekToStart,
-        SeekToEnd
+        SeekToEnd,
+        NextTrack,
+        PreviousTrack,
+        VolumeUp,
+        VolumeDown,
+        ToggleMute,
+        LikeCurrentTrack,
+        ToggleQueue,
+        NavigateBack,
+        OpenSettings
     ]
 );
 
@@ -69,6 +78,8 @@ const SCRUBBER_KEY_CONTEXT: &str = "Scrubber";
 /// The key context of a focused control. Space activates the control instead
 /// of toggling playback while it is set.
 const CONTROL_KEY_CONTEXT: &str = "Control";
+/// The key context of the focused volume slider.
+const VOLUME_KEY_CONTEXT: &str = "Volume";
 /// The key context gpui-kit gives a focused text input.
 const INPUT_KEY_CONTEXT: &str = "Input";
 
@@ -118,7 +129,7 @@ impl RiddimPalette {
         selection: 0xD8ECFC,
         text_primary: 0x171717,
         text: 0x494440,
-        text_muted: 0x757373,
+        text_muted: 0x676564,
         border: 0xE8E8E8,
         focus_ring: 0x848281,
         danger: 0xEF4444,
@@ -151,7 +162,7 @@ impl RiddimPalette {
         selection: 0x183B56,
         text_primary: 0xF5F3EF,
         text: 0xD5D1CB,
-        text_muted: 0xA09D99,
+        text_muted: 0xB0ADA9,
         border: 0x414141,
         focus_ring: 0xA8A5A1,
         danger: 0xF87171,
@@ -175,6 +186,15 @@ impl RiddimPalette {
     };
 }
 
+/// "1 song", "2 songs": a count with the noun that agrees with it.
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
 fn is_dark_appearance(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
@@ -189,6 +209,8 @@ fn resolve_dark_mode(preference: ThemePreference, appearance: WindowAppearance) 
         ThemePreference::Dark => true,
     }
 }
+/// How far one volume key press or scroll notch moves the volume.
+const VOLUME_STEP: f32 = 0.05;
 const VOLUME_SLIDER_WIDTH: Rems = Rems(7.5);
 const VOLUME_SLIDER_RIGHT_INSET: Rems = Rems(9.);
 const PLAYER_LEFT_WIDTH: Rems = Rems(22.5);
@@ -315,6 +337,9 @@ enum Route {
 enum SearchKind {
     Tracks,
     Playlists,
+    Artists,
+    Albums,
+    Podcasts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

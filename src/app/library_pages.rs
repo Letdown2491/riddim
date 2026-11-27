@@ -69,7 +69,10 @@ impl LibrarySection {
         match self {
             Self::LikedSongs => components::revalidating_detail(
                 if library.loaded() {
-                    format!("{track_count} tracks loaded from Spotify")
+                    format!(
+                        "{} loaded from Spotify",
+                        count_label(track_count, "song", "songs")
+                    )
                 } else {
                     "Liked on Spotify".to_owned()
                 },
@@ -229,6 +232,10 @@ impl ShowsPage {
         if self.loaded && (loading || catalog_data_is_fresh(self.loaded_at)) {
             return;
         }
+        // Retrying a failure shows the loading state rather than the old error.
+        if self.error.take().is_some() {
+            self.loaded = false;
+        }
         let reply = request(&self.backend, |respond| BackendCommand::LoadSavedShows {
             respond,
         });
@@ -262,19 +269,25 @@ impl Render for ShowsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = appearance::Appearance::palette(cx);
         let content = if let Some(error) = self.error.as_deref().filter(|_| self.shows.is_empty()) {
-            components::empty_state(palette, format!("Unable to load shows: {error}"))
-                .into_any_element()
+            components::error_state(
+                palette,
+                "retry-podcasts",
+                "Unable to load podcasts",
+                error.to_owned(),
+                cx.listener(|this, _, _, cx| this.refresh(cx)),
+            )
+            .into_any_element()
         } else if !self.shows.is_empty() {
             self.shows_list.update(cx, |list, cx| {
                 list.show("saved-shows", self.shows.clone(), cx)
             });
             self.shows_list.clone().into_any_element()
         } else if self.request.is_some() {
-            components::empty_state(palette, "Loading shows…").into_any_element()
+            components::empty_state(palette, "Loading podcasts…").into_any_element()
         } else {
             components::empty_state(
                 palette,
-                "No saved shows. Follow podcasts in Spotify to see them here.",
+                "No saved podcasts. Follow podcasts in Spotify to see them here.",
             )
             .into_any_element()
         };
@@ -284,7 +297,7 @@ impl Render for ShowsPage {
             .child(components::page_heading(
                 palette,
                 "Podcasts",
-                "Saved Spotify shows",
+                "Saved on Spotify",
             ))
             .child(content)
     }

@@ -1,5 +1,10 @@
 use super::*;
 
+/// How long typing must pause before the search runs on its own.
+const LIVE_SEARCH_DELAY: Duration = Duration::from_millis(400);
+/// The shortest query worth searching as the listener types.
+const LIVE_SEARCH_MIN_CHARS: usize = 2;
+
 impl Workspace {
     /// A pointer press returns keyboard focus to the workspace before the
     /// pressed element can claim it. Controls decline it, so the playback
@@ -65,9 +70,18 @@ impl Workspace {
             self.close_queue(cx);
             return;
         }
+        if self.logout_confirmation_open {
+            self.cancel_logout(cx);
+            return;
+        }
         if self.session.read(cx).app_change_confirmation_open() {
             self.cancel_spotify_app_change(cx);
         }
+    }
+
+    pub(super) fn cancel_logout(&mut self, cx: &mut Context<Self>) {
+        self.logout_confirmation_open = false;
+        cx.notify();
     }
 
     pub(super) fn toggle_playback(
@@ -80,6 +94,45 @@ impl Workspace {
             return;
         }
         self.player.update(cx, |player, cx| player.toggle(cx));
+    }
+
+    pub(super) fn like_current_track(
+        &mut self,
+        _: &LikeCurrentTrack,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track) = self.player.read(cx).now_playing().cloned() else {
+            return;
+        };
+        if track.provider != model::Provider::Spotify {
+            return;
+        }
+        let library = services::AppServices::library(cx);
+        let liked = library.read(cx).is_track_liked(&track);
+        library.update(cx, |library, cx| library.set_track_liked(track, !liked, cx));
+    }
+
+    pub(super) fn toggle_queue(&mut self, _: &ToggleQueue, _: &mut Window, cx: &mut Context<Self>) {
+        if self.player_bar.read(cx).queue_open() {
+            self.close_queue(cx);
+        } else {
+            self.close_account_menu(cx);
+            self.player_bar
+                .update(cx, |bar, cx| bar.set_queue_open(true, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn navigate_back(
+        &mut self,
+        _: &NavigateBack,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(origin) = self.router.back_target() {
+            self.navigate(origin, cx);
+        }
     }
 
     pub(super) fn authenticate(&mut self, cx: &mut Context<Self>) {
@@ -166,7 +219,22 @@ impl Workspace {
         self.playlist.update(cx, |page, cx| page.open(playlist, cx));
     }
 
+    /// Searches once the listener stops typing for a moment, so results
+    /// follow the query without a request per keystroke. Return still
+    /// searches at once, and for one-letter queries too.
+    pub(super) fn schedule_live_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.read(cx).pending_query().chars().count() < LIVE_SEARCH_MIN_CHARS {
+            self.live_search = None;
+            return;
+        }
+        self.live_search = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LIVE_SEARCH_DELAY).await;
+            let _ = this.update(cx, |this, cx| this.submit_search(cx));
+        }));
+    }
+
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
+        self.live_search = None;
         if !self.search.update(cx, |search, cx| search.submit(cx)) {
             return;
         }
@@ -337,7 +405,7 @@ impl Workspace {
     /// Queues a radio seeded from `track`, tracking the request so a later
     /// failure or cancellation can clear the notice it puts up.
     fn start_track_radio(&mut self, track: model::Track, cx: &mut Context<Self>) {
-        self.action_notice = Some(SharedString::new_static("Starting track radio…"));
+        self.action_notice = Some(SharedString::new_static("Starting song radio…"));
         let request_id = next_request_id(&mut self.radio_request_id);
         self.pending_radio_request = Some(request_id);
         let started = self
@@ -345,7 +413,7 @@ impl Workspace {
             .update(cx, |player, cx| player.start_radio(request_id, track, cx));
         if !started {
             self.pending_radio_request = None;
-            self.action_notice = Some(SharedString::new_static("Unable to start track radio"));
+            self.action_notice = Some(SharedString::new_static("Unable to start song radio"));
         }
     }
 }

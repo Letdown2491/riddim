@@ -117,6 +117,7 @@ impl TrackList {
         };
         let palette = appearance::Appearance::palette(cx);
         let is_current_track = self.player.read(cx).is_current_track(track);
+        let playing = self.player.read(cx).playing();
         let menu_open = self
             .menu_open
             .as_ref()
@@ -139,7 +140,7 @@ impl TrackList {
             self.image_cache.clone(),
         )
         .compact(compact)
-        .current(is_current_track)
+        .current(is_current_track, playing)
         .menu(menu_open, menu)
         .liked(liked)
         .on_play(cx.listener(move |this, _, _, cx| this.play_from(index, cx)))
@@ -165,7 +166,17 @@ impl TrackList {
         .into_any_element()
     }
 
+    /// Plays the list from `index`, or pauses and resumes it when that row
+    /// is already the current track.
     fn play_from(&mut self, index: usize, cx: &mut Context<Self>) {
+        let current = self
+            .tracks
+            .get(index)
+            .is_some_and(|track| self.player.read(cx).is_current_track(track));
+        if current {
+            self.player.update(cx, |player, cx| player.toggle(cx));
+            return;
+        }
         let tracks = self.tracks.to_vec();
         self.player
             .update(cx, |player, cx| player.play_context(tracks, index, cx));
@@ -314,7 +325,7 @@ impl TrackList {
                 components::text_menu_item(
                     palette,
                     ("track-menu-radio", index),
-                    "Start track radio",
+                    "Start song radio",
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.menu_open = None;
@@ -349,7 +360,7 @@ impl TrackList {
                 components::text_menu_item(
                     palette,
                     ("track-menu-spotify", index),
-                    "Open track in Spotify",
+                    "Open song in Spotify",
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.menu_open = None;
@@ -654,6 +665,156 @@ impl Render for ShowList {
                                     }))
                                     .into_any_element()
                                 })
+                            })
+                            .collect()
+                    }),
+                )
+                .flex_1()
+                .min_h_0(),
+            )
+    }
+}
+
+/// One artist, album, or podcast in search results: artwork, a name, a
+/// detail line, and the page it opens.
+#[derive(Clone)]
+pub(super) struct ResultItem {
+    pub(super) name: SharedString,
+    pub(super) detail: SharedString,
+    pub(super) artwork_url: Option<String>,
+    pub(super) fallback_icon: RiddimIcon,
+    pub(super) open: PageEvent,
+}
+
+impl ResultItem {
+    pub(super) fn artist(artist: model::Artist) -> Self {
+        Self {
+            detail: "Artist".into(),
+            artwork_url: artist.artwork_url,
+            fallback_icon: RiddimIcon::Person,
+            open: PageEvent::OpenArtist(model::ArtistRef {
+                name: artist.name.clone(),
+                source_id: Some(artist.source_id),
+                spotify_uri: artist.spotify_uri,
+            }),
+            name: artist.name,
+        }
+    }
+
+    pub(super) fn album(album: model::Album) -> Self {
+        let artists = album
+            .artists
+            .iter()
+            .map(|artist| artist.name.as_ref())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let year = album.release_date.as_deref().and_then(|date| date.get(..4));
+        let detail = match year {
+            Some(year) if !artists.is_empty() => format!("{artists} · {year}"),
+            Some(year) => year.to_owned(),
+            None => artists,
+        };
+        Self {
+            detail: detail.into(),
+            fallback_icon: RiddimIcon::MusicNote,
+            open: PageEvent::OpenAlbum(model::AlbumRef {
+                name: album.name.clone(),
+                source_id: Some(album.source_id),
+                spotify_uri: album.spotify_uri,
+                artwork_url: album.artwork_url.clone(),
+            }),
+            artwork_url: album.artwork_url,
+            name: album.name,
+        }
+    }
+
+    pub(super) fn podcast(show: model::Show) -> Self {
+        Self {
+            name: show.name.clone(),
+            detail: if show.publisher.is_empty() {
+                "Podcast".into()
+            } else {
+                show.publisher.clone()
+            },
+            artwork_url: show.artwork_url.clone(),
+            fallback_icon: RiddimIcon::Mic,
+            open: PageEvent::OpenShow(show),
+        }
+    }
+}
+
+/// A virtualized list of [`ResultItem`]s.
+pub(super) struct ResultList {
+    /// Set by `show`, which always runs before the list is first painted.
+    id: Option<ElementId>,
+    items: Arc<[ResultItem]>,
+    image_cache: Entity<image_cache::BoundedImageCache>,
+}
+
+impl EventEmitter<PageEvent> for ResultList {}
+
+impl ResultList {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            id: None,
+            items: Arc::default(),
+            image_cache: services::AppServices::image_cache(cx),
+        }
+    }
+
+    /// Same contract as [`ShowList::show`].
+    pub(super) fn show(
+        &mut self,
+        id: impl Into<ElementId>,
+        items: Arc<[ResultItem]>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = Some(id.into());
+        if self.id == id && Arc::ptr_eq(&self.items, &items) {
+            return;
+        }
+        self.id = id;
+        self.items = items;
+        cx.notify();
+    }
+}
+
+impl Render for ResultList {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = appearance::Appearance::palette(cx);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .rounded(tokens::PANEL_RADIUS)
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(palette.border))
+            .child(
+                uniform_list(
+                    self.id
+                        .clone()
+                        .expect("show sets the id before first paint"),
+                    self.items.len(),
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        let items = this.items.clone();
+                        range
+                            .filter_map(|index| {
+                                let item = items.get(index)?.clone();
+                                let open = item.open.clone();
+                                Some(
+                                    track_row::ResultRow::new(
+                                        index,
+                                        item,
+                                        palette,
+                                        this.image_cache.clone(),
+                                    )
+                                    .on_open(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(open.clone());
+                                    }))
+                                    .into_any_element(),
+                                )
                             })
                             .collect()
                     }),

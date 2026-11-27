@@ -17,13 +17,33 @@
 
 ## Features
 
-- Search tracks and playlists
-- Play music locally with queue, history, and radio
+- Search songs, artists, albums, playlists, and podcasts as you type
+- Play music locally with queue, history, and radio; drag to reorder the
+  queue, and undo removals
 - Browse native artist and album pages
 - Pin playlists to the sidebar
 - Now Playing and media key controls through MPRIS
 - Light, dark, and system appearances
 - Persistent playback and library state
+- Keyboard control throughout, with screen-reader labels on every control
+
+## Keyboard Shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Play / pause | Space |
+| Next / previous track | Ctrl+→ / Ctrl+← |
+| Volume up / down | Ctrl+↑ / Ctrl+↓ |
+| Mute | Ctrl+Shift+↓ |
+| Like the playing song | Ctrl+S |
+| Show or hide the queue | Ctrl+U |
+| Search | Ctrl+K |
+| Back | Alt+← or the mouse back button |
+| Settings | Ctrl+, |
+| Close the window / quit | Ctrl+W / Ctrl+Q |
+
+On macOS, Cmd replaces Ctrl, and Back is Cmd+[. With the seek or volume
+slider focused, the arrow keys move it.
 
 ## Built With
 

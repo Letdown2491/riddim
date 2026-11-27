@@ -292,7 +292,7 @@ impl Sidebar {
             .flex_col()
             .gap_2()
             .px_2p5()
-            .child(components::section_label(palette, "Pinned Playlists"));
+            .child(components::section_label(palette, "Pinned playlists"));
         let pinned_playlists = self.library.read(cx).pinned_playlists().clone();
         let show_pinned = self.library.read(cx).local_loaded();
         if show_pinned {
@@ -305,7 +305,14 @@ impl Sidebar {
                         .justify_start()
                         .text_sm()
                         .text_color(rgb(palette.text))
-                        .child(playlist.name)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_ellipsis()
+                                .line_clamp(1)
+                                .child(playlist.name),
+                        )
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(SidebarEvent::OpenPlaylist {
                                 playlist: selected_playlist.clone(),
@@ -394,6 +401,12 @@ impl Sidebar {
                 },
             );
         let brand = components::bare_button("sidebar-toggle")
+            .aria_label(if self.collapsed {
+                "Expand sidebar"
+            } else {
+                "Collapse sidebar"
+            })
+            .aria_expanded(!self.collapsed)
             .test_support()
             .track_focus(&self.toggle_focus)
             .h_12()

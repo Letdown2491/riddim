@@ -145,6 +145,11 @@ impl BlockingStore {
         self.call(move |store| store.set_autoplay(autoplay)).await
     }
 
+    async fn set_update_checks(&self, enabled: bool) -> Result<()> {
+        self.call(move |store| store.set_update_checks(enabled))
+            .await
+    }
+
     async fn set_volume_preference(&self, volume: f32) -> Result<()> {
         self.call(move |store| store.set_volume_preference(volume))
             .await
@@ -305,6 +310,19 @@ pub type ShowDetails = (Show, Vec<Track>);
 pub enum SearchKind {
     Tracks,
     Playlists,
+    Artists,
+    Albums,
+    Podcasts,
+}
+
+/// One kind of search result, matching the [`SearchKind`] asked for.
+#[derive(Debug)]
+pub enum SearchResults {
+    Tracks(Vec<Track>),
+    Playlists(Vec<Playlist>),
+    Artists(Vec<Artist>),
+    Albums(Vec<Album>),
+    Podcasts(Vec<Show>),
 }
 
 #[derive(Debug)]
@@ -332,7 +350,7 @@ pub enum BackendCommand {
         query: String,
         /// The tab the search page is showing; the other kind is not fetched.
         kind: SearchKind,
-        respond: Reply<TrackAndPlaylistResults>,
+        respond: Reply<SearchResults>,
     },
     LoadPlaylist {
         playlist: Playlist,
@@ -384,6 +402,22 @@ pub enum BackendCommand {
         index: usize,
         up: bool,
     },
+    /// Moves the upcoming track at drawer position `from` to drawer position
+    /// `to`, for a drag in the drawer.
+    MoveQueueTrack {
+        from: usize,
+        to: usize,
+    },
+    /// Puts a removed track back at drawer position `index`, undoing a
+    /// removal.
+    RestoreQueueTrack {
+        index: usize,
+        track: Track,
+    },
+    /// Drops every upcoming track, keeping the one playing.
+    ClearQueue,
+    /// Puts back the upcoming tracks a clear dropped.
+    RestoreQueue(Vec<Track>),
     /// The track started playing, so it belongs in the listening history.
     MarkPlayed(Track),
     /// Preference writes ride the storage worker: the caller updates its
@@ -392,6 +426,7 @@ pub enum BackendCommand {
     SetThemePreference(ThemePreference),
     SetSidebarCollapsed(bool),
     SetAutoplay(bool),
+    SetUpdateChecks(bool),
     /// Persists the mixer volume the listener set, so a restart comes back
     /// at the same level.
     SetVolumePreference(f32),
@@ -1403,6 +1438,12 @@ impl Worker {
             BackendCommand::PlayNext(track) => self.play_next(track).await,
             BackendCommand::AppendToQueue(track) => self.append_to_queue(track).await,
             BackendCommand::RemoveFromQueue { index } => self.remove_from_queue(index).await,
+            BackendCommand::MoveQueueTrack { from, to } => self.move_queue_track(from, to).await,
+            BackendCommand::RestoreQueueTrack { index, track } => {
+                self.restore_queue_track(index, track).await
+            }
+            BackendCommand::ClearQueue => self.clear_queue().await,
+            BackendCommand::RestoreQueue(tracks) => self.restore_queue(tracks).await,
             BackendCommand::ReorderQueueTrack { index, up } => {
                 self.reorder_queue_track(index, up).await
             }
@@ -1503,6 +1544,7 @@ impl Worker {
                 self.store.set_sidebar_collapsed(collapsed).await
             }
             BackendCommand::SetAutoplay(autoplay) => self.store.set_autoplay(autoplay).await,
+            BackendCommand::SetUpdateChecks(enabled) => self.store.set_update_checks(enabled).await,
             BackendCommand::SetVolumePreference(volume) => {
                 self.store.set_volume_preference(volume).await
             }
@@ -1857,6 +1899,68 @@ impl Worker {
         let removed = self.queue.tracks.remove(absolute);
         if let Err(error) = self.persist_queue(current).await {
             self.queue.tracks.insert(absolute, removed);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn move_queue_track(&mut self, from: usize, to: usize) -> Result<()> {
+        if self.queue.context.is_some() {
+            return Err(anyhow!("the queue belongs to the playing playlist"));
+        }
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let from = self.drawer_index_to_absolute(from)?;
+        let to = (current + 1 + to).min(self.queue.tracks.len() - 1);
+        if from == to {
+            return Ok(());
+        }
+        let track = self.queue.tracks.remove(from);
+        self.queue.tracks.insert(to, track);
+        if let Err(error) = self.persist_queue(current).await {
+            let track = self.queue.tracks.remove(to);
+            self.queue.tracks.insert(from, track);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn restore_queue_track(&mut self, index: usize, track: Track) -> Result<()> {
+        if self.queue.context.is_some() {
+            return Err(anyhow!("the queue belongs to the playing playlist"));
+        }
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let at = (current + 1 + index).min(self.queue.tracks.len());
+        self.queue.tracks.insert(at, track);
+        if let Err(error) = self.persist_queue(current).await {
+            self.queue.tracks.remove(at);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn clear_queue(&mut self) -> Result<()> {
+        if self.queue.context.is_some() {
+            return Err(anyhow!("the queue belongs to the playing playlist"));
+        }
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let dropped = self.queue.tracks.split_off(current + 1);
+        if let Err(error) = self.persist_queue(current).await {
+            self.queue.tracks.extend(dropped);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn restore_queue(&mut self, tracks: Vec<Track>) -> Result<()> {
+        if self.queue.context.is_some() {
+            return Err(anyhow!("the queue belongs to the playing playlist"));
+        }
+        let current = self.queue.index.context("Nothing is currently playing")?;
+        let restored = tracks.len();
+        self.queue.tracks.extend(tracks);
+        if let Err(error) = self.persist_queue(current).await {
+            let keep = self.queue.tracks.len() - restored;
+            self.queue.tracks.truncate(keep);
             return Err(error);
         }
         Ok(())
@@ -2797,21 +2901,24 @@ impl CatalogFetches {
         spotify: Spotify,
         query: String,
         kind: SearchKind,
-        respond: Reply<TrackAndPlaylistResults>,
+        respond: Reply<SearchResults>,
     ) {
         // The search page shows one tab at a time, so only the kind it is
         // showing is fetched; it asks for the other when first visited.
         Self::start(&mut self.search, respond, "Spotify search", async move {
-            match kind {
-                SearchKind::Tracks => {
-                    let tracks = spotify.search_tracks(&query).await?;
-                    Ok((tracks, Vec::new()))
-                }
+            Ok(match kind {
+                SearchKind::Tracks => SearchResults::Tracks(spotify.search_tracks(&query).await?),
                 SearchKind::Playlists => {
-                    let playlists = spotify.search_playlists(&query).await?;
-                    Ok((Vec::new(), playlists))
+                    SearchResults::Playlists(spotify.search_playlists(&query).await?)
                 }
-            }
+                SearchKind::Artists => {
+                    SearchResults::Artists(spotify.search_artists(&query).await?)
+                }
+                SearchKind::Albums => SearchResults::Albums(spotify.search_albums(&query).await?),
+                SearchKind::Podcasts => {
+                    SearchResults::Podcasts(spotify.search_shows(&query).await?)
+                }
+            })
         });
     }
 

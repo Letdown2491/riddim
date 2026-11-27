@@ -255,7 +255,11 @@ impl Settings {
             .child(Self::settings_section_header(
                 palette,
                 "Updates",
-                "New versions install in place from GitHub releases.",
+                if updater::INSTALLS_IN_PLACE {
+                    "New versions install in place from GitHub releases."
+                } else {
+                    "Riddim checks GitHub for new releases."
+                },
             ))
             .child(
                 div()
@@ -276,7 +280,11 @@ impl Settings {
                                 .child(Self::playback_setting_row(
                                     palette,
                                     "Check for updates automatically",
-                                    "Once a day. You choose when to install.",
+                                    if updater::INSTALLS_IN_PLACE {
+                                        "Once a day. You choose when to install."
+                                    } else {
+                                        "At launch and once a day after."
+                                    },
                                     components::focus_ring_around(
                                         palette,
                                         &self.automatic_updates_focus,
@@ -304,14 +312,23 @@ impl Settings {
         let (detail, emphasized) = match check {
             None => ("This build does not update itself.".to_owned(), false),
             Some(UpdateCheck::Unknown) => ("Not checked yet.".to_owned(), false),
+            Some(UpdateCheck::Checking) => ("Checking for updates…".to_owned(), false),
             Some(UpdateCheck::UpToDate) => ("Up to date.".to_owned(), false),
-            Some(UpdateCheck::Available(version)) => {
+            Some(UpdateCheck::Available(version)) if updater::INSTALLS_IN_PLACE => {
                 (format!("Riddim {version} is ready to install."), true)
             }
+            Some(UpdateCheck::Available(version)) => {
+                (format!("Riddim {version} is available."), true)
+            }
             Some(UpdateCheck::Skipped(version)) => (format!("Version {version} skipped."), false),
+            Some(UpdateCheck::Failed) => (
+                "Could not reach GitHub. Check your connection and try again.".to_owned(),
+                false,
+            ),
         };
         let action = match check {
-            Some(UpdateCheck::Available(_)) => "Install update",
+            Some(UpdateCheck::Available(_)) if updater::INSTALLS_IN_PLACE => "Install update",
+            Some(UpdateCheck::Available(_)) => "View release",
             _ => "Check for updates",
         };
         h_flex()

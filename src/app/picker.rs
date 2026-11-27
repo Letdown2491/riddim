@@ -360,7 +360,7 @@ impl PlaylistPicker {
         palette: RiddimPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let detail = format!("{} tracks", playlist.track_count);
+        let detail = count_label(playlist.track_count as usize, "song", "songs");
         components::flush_button(palette, ("picker-playlist", index))
             .test_support()
             .w_full()
@@ -375,10 +375,17 @@ impl PlaylistPicker {
                 tokens::CONTROL_ICON,
                 palette.text_muted,
             ))
-            .child(playlist.name.clone())
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .text_ellipsis()
+                    .line_clamp(1)
+                    .child(playlist.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
                     .text_right()
                     .text_xs()
                     .text_color(rgb(palette.text_muted))
@@ -455,7 +462,7 @@ impl PlaylistPicker {
                     .child(title),
             )
             .child(
-                components::icon_button(palette, "picker-close", RiddimIcon::Close)
+                components::icon_button(palette, "picker-close", RiddimIcon::Close, "Close")
                     .test_support()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close(cx);

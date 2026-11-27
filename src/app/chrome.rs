@@ -236,9 +236,10 @@ impl Toolbar {
                         palette,
                         "account-logout",
                         RiddimIcon::SignOut,
-                        "Logout",
+                        "Log out…",
                         true,
                     )
+                    .test_support()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
                         cx.emit(ToolbarEvent::Logout);
@@ -279,6 +280,7 @@ impl Render for Toolbar {
                                 palette,
                                 "detail-back",
                                 RiddimIcon::ChevronLeft,
+                                "Back",
                             )
                             .on_click(cx.listener(
                                 move |_, _, _, cx| {
@@ -307,25 +309,29 @@ impl Render for Toolbar {
                 div()
                     .relative()
                     .child(
-                        components::filled_button(palette, "account")
-                            .test_support()
-                            .size_10()
-                            .rounded_full()
-                            .text_color(rgb(palette.on_accent))
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(components::profile_avatar(
-                                profile_artwork,
-                                components::initials(&profile_name),
-                                window,
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu_open = !this.menu_open;
-                                if this.menu_open {
-                                    cx.emit(ToolbarEvent::MenuOpened);
-                                }
-                                cx.notify();
-                            })),
+                        components::labelled(
+                            components::filled_button(palette, "account"),
+                            "Account",
+                        )
+                        .aria_expanded(self.menu_open)
+                        .test_support()
+                        .size_10()
+                        .rounded_full()
+                        .text_color(rgb(palette.on_accent))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(components::profile_avatar(
+                            profile_artwork,
+                            components::initials(&profile_name),
+                            window,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = !this.menu_open;
+                            if this.menu_open {
+                                cx.emit(ToolbarEvent::MenuOpened);
+                            }
+                            cx.notify();
+                        })),
                     )
                     .when(self.menu_open, |anchor| {
                         anchor.child(deferred(self.account_menu(palette, cx)))
@@ -347,6 +353,58 @@ pub(super) fn spotify_app_change_confirmation(
     } else {
         "This removes the saved Client ID and restarts Spotify setup. Your settings stay."
     };
+    destructive_confirmation(
+        palette,
+        Confirmation {
+            title: "Change Spotify developer app?",
+            consequence,
+            confirm_label: "Change developer app",
+            cancel_id: "cancel-spotify-app-change",
+            confirm_id: "confirm-spotify-app-change",
+        },
+        cancel,
+        confirm,
+    )
+}
+
+/// Asks before signing out, which also forgets the Soloist key and the
+/// speaker pairing, so getting back in takes the whole setup again.
+pub(super) fn logout_confirmation(
+    palette: RiddimPalette,
+    cancel: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    confirm: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    destructive_confirmation(
+        palette,
+        Confirmation {
+            title: "Log out of Spotify?",
+            consequence: "Riddim forgets your sign-in, your Soloist API key, and its \
+                          speaker pairing, and clears its library cache. Logging back in \
+                          means pasting the key and pairing again.",
+            confirm_label: "Log out",
+            cancel_id: "cancel-logout",
+            confirm_id: "confirm-logout",
+        },
+        cancel,
+        confirm,
+    )
+}
+
+struct Confirmation {
+    title: &'static str,
+    consequence: &'static str,
+    confirm_label: &'static str,
+    cancel_id: &'static str,
+    confirm_id: &'static str,
+}
+
+/// A modal question over a scrim, with Cancel beside a destructive action.
+fn destructive_confirmation(
+    palette: RiddimPalette,
+    confirmation: Confirmation,
+    cancel: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    confirm: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
     div()
         .absolute()
         .top_0()
@@ -372,7 +430,7 @@ pub(super) fn spotify_app_change_confirmation(
                         .text_xl()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child("Change Spotify developer app?"),
+                        .child(confirmation.title),
                 )
                 .child(
                     div()
@@ -380,7 +438,7 @@ pub(super) fn spotify_app_change_confirmation(
                         .text_sm()
                         .line_height(relative(1.5))
                         .text_color(rgb(palette.text))
-                        .child(consequence),
+                        .child(confirmation.consequence),
                 )
                 .child(
                     div()
@@ -389,16 +447,13 @@ pub(super) fn spotify_app_change_confirmation(
                         .justify_end()
                         .gap_2()
                         .child(
-                            components::settings_button(
-                                palette,
-                                "cancel-spotify-app-change",
-                                "Cancel",
-                            )
-                            .test_support()
-                            .on_click(cancel),
+                            components::settings_button(palette, confirmation.cancel_id, "Cancel")
+                                .test_support()
+                                .on_click(cancel),
                         )
                         .child(
-                            components::filled_button(palette, "confirm-spotify-app-change")
+                            components::filled_button(palette, confirmation.confirm_id)
+                                .test_support()
                                 .h_10()
                                 .px_3p5()
                                 .rounded(tokens::CONTROL_RADIUS)
@@ -407,7 +462,7 @@ pub(super) fn spotify_app_change_confirmation(
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.on_destructive))
                                 .hover(|style| style.opacity(0.88))
-                                .child("Change developer app")
+                                .child(confirmation.confirm_label)
                                 .on_click(confirm),
                         ),
                 ),

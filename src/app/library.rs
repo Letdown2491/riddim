@@ -31,6 +31,11 @@ pub(super) struct LibraryLoaded;
 
 impl EventEmitter<LibraryLoaded> for Library {}
 
+/// The listener took a track out of Liked Songs, which they may want to undo.
+pub(super) struct TrackUnliked(pub(super) model::Track);
+
+impl EventEmitter<TrackUnliked> for Library {}
+
 impl Library {
     pub(super) fn new(backend: BackendHandle) -> Self {
         Self {
@@ -186,6 +191,9 @@ impl Library {
         }
         self.apply_track_liked(track.clone(), liked);
         cx.notify();
+        if !liked {
+            cx.emit(TrackUnliked(track.clone()));
+        }
         self.backend
             .send(BackendCommand::SetTrackLiked { track, liked });
     }

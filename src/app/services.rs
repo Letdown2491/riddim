@@ -213,6 +213,12 @@ impl AppServices {
         Self::queue_preference(BackendCommand::SetAutoplay(autoplay), cx)
     }
 
+    pub(super) fn set_update_checks(enabled: bool, cx: &mut App) -> Option<anyhow::Result<()>> {
+        let services = cx.global_mut::<Self>();
+        services.preferences.update_checks = enabled;
+        Self::queue_preference(BackendCommand::SetUpdateChecks(enabled), cx)
+    }
+
     /// Queues a durable preference write on the backend's storage worker
     /// instead of upserting on the UI thread, reporting whether the write was
     /// queued. The backend's own re-reads of the preferences (autoplay, for

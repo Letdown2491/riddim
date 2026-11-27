@@ -3,7 +3,7 @@ use crate::backend::SearchKind as ResultKind;
 use gpui_kit::TestSupportExt as _;
 
 use page::PageEvent;
-use track_list::{PlaylistList, TrackList};
+use track_list::{PlaylistList, ResultItem, ResultList, TrackList};
 
 /// Sends `command` and hands back the reply channel to await.
 ///
@@ -130,6 +130,59 @@ fn search_slot(kind: SearchKind) -> usize {
     match kind {
         SearchKind::Tracks => 0,
         SearchKind::Playlists => 1,
+        SearchKind::Artists => 2,
+        SearchKind::Albums => 3,
+        SearchKind::Podcasts => 4,
+    }
+}
+
+impl SearchKind {
+    const ALL: [Self; 5] = [
+        Self::Tracks,
+        Self::Artists,
+        Self::Albums,
+        Self::Playlists,
+        Self::Podcasts,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tracks => "Songs",
+            Self::Playlists => "Playlists",
+            Self::Artists => "Artists",
+            Self::Albums => "Albums",
+            Self::Podcasts => "Podcasts",
+        }
+    }
+
+    fn tab_id(self) -> &'static str {
+        match self {
+            Self::Tracks => "tab-tracks",
+            Self::Playlists => "tab-playlists",
+            Self::Artists => "tab-artists",
+            Self::Albums => "tab-albums",
+            Self::Podcasts => "tab-podcasts",
+        }
+    }
+
+    fn nothing_found(self) -> &'static str {
+        match self {
+            Self::Tracks => "No songs found",
+            Self::Playlists => "No playlists found",
+            Self::Artists => "No artists found",
+            Self::Albums => "No albums found",
+            Self::Podcasts => "No podcasts found",
+        }
+    }
+
+    fn backend(self) -> ResultKind {
+        match self {
+            Self::Tracks => ResultKind::Tracks,
+            Self::Playlists => ResultKind::Playlists,
+            Self::Artists => ResultKind::Artists,
+            Self::Albums => ResultKind::Albums,
+            Self::Podcasts => ResultKind::Podcasts,
+        }
     }
 }
 
@@ -143,16 +196,20 @@ pub(super) struct SearchPage {
     kind: SearchKind,
     tracks: Arc<[model::Track]>,
     playlists: Arc<[model::Playlist]>,
-    /// Whether each kind has results for `results_query`. The inactive tab
-    /// loads lazily the first time the listener switches to it.
-    loaded: [bool; 2],
+    /// Artists, albums, and podcasts, by [`search_slot`]. The track and
+    /// playlist slots stay empty.
+    entities: [Arc<[ResultItem]>; 5],
+    /// Whether each kind has results for `results_query`. A tab loads
+    /// lazily the first time the listener switches to it.
+    loaded: [bool; 5],
     /// The kind with a search in flight, if any.
     searching: Option<SearchKind>,
     error: Option<SharedString>,
     request: Option<gpui_kit::Task<()>>,
     track_list: Entity<TrackList>,
     playlist_list: Entity<PlaylistList>,
-    _list_subscriptions: [Subscription; 2],
+    result_list: Entity<ResultList>,
+    _list_subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<PageEvent> for SearchPage {}
@@ -161,6 +218,7 @@ impl SearchPage {
     pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
         let track_list = cx.new(TrackList::new);
         let playlist_list = cx.new(PlaylistList::new);
+        let result_list = cx.new(|cx| ResultList::new(cx));
         Self {
             backend,
             query: String::new(),
@@ -168,16 +226,19 @@ impl SearchPage {
             kind: SearchKind::Tracks,
             tracks: Arc::default(),
             playlists: Arc::default(),
-            loaded: [false; 2],
+            entities: Default::default(),
+            loaded: [false; 5],
             searching: None,
             error: None,
             request: None,
             _list_subscriptions: [
                 page::forward(&track_list, cx),
                 page::forward(&playlist_list, cx),
+                page::forward(&result_list, cx),
             ],
             track_list,
             playlist_list,
+            result_list,
         }
     }
 
@@ -186,50 +247,73 @@ impl SearchPage {
         cx.notify();
     }
 
+    /// The typed query, trimmed, for deciding whether a search is worth
+    /// running as the listener types.
+    pub(super) fn pending_query(&self) -> &str {
+        self.query.trim()
+    }
+
     pub(super) fn set_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
         self.kind = kind;
-        // The inactive tab loads lazily: the first visit after a search
-        // fetches what the search used to fetch up front. Re-clicking a tab
-        // whose fetch failed tries again, since a failed kind never counts
-        // as loaded.
-        let slot = search_slot(kind);
-        if !self.loaded[slot] && self.searching != Some(kind) && !self.results_query.is_empty() {
+        // A tab loads lazily: the first visit after a search fetches it.
+        // Re-clicking a tab whose fetch failed tries again, since a failed
+        // kind never counts as loaded.
+        if !self.loaded[search_slot(kind)]
+            && self.searching != Some(kind)
+            && !self.results_query.is_empty()
+        {
             let query = self.results_query.clone();
             self.search_kind(kind, query, cx);
         }
         cx.notify();
     }
 
-    /// Runs the trimmed query, reporting whether there was one to run.
+    /// Runs the trimmed query, reporting whether there was one to run. The
+    /// query already showing, or already on its way, is not fetched again.
     pub(super) fn submit(&mut self, cx: &mut Context<Self>) -> bool {
         let query = self.query.trim().to_owned();
         if query.is_empty() {
             return false;
         }
-        self.loaded = [false; 2];
+        let slot = search_slot(self.kind);
+        if query == self.results_query
+            && self.error.is_none()
+            && (self.loaded[slot] || self.searching == Some(self.kind))
+        {
+            return true;
+        }
+        self.loaded = [false; 5];
         self.error = None;
         // The old results answer a query that is no longer showing, and the
-        // kind not being fetched now loads lazily, so drop both.
+        // other kinds load lazily, so drop them all.
         self.tracks = Arc::default();
         self.playlists = Arc::default();
+        self.entities = Default::default();
         self.results_query = query.clone();
         self.search_kind(self.kind, query, cx);
         cx.notify();
         true
     }
 
+    /// Searches the current query again, after a failure.
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.results_query.is_empty() {
+            return;
+        }
+        self.error = None;
+        let query = self.results_query.clone();
+        self.search_kind(self.kind, query, cx);
+        cx.notify();
+    }
+
     /// Fetches `kind` for `query`, replacing any search still in flight. The
-    /// reply only updates the kind it fetched: the other tab keeps its own
-    /// loading state until the listener visits it.
+    /// reply only updates the kind it fetched.
     fn search_kind(&mut self, kind: SearchKind, query: String, cx: &mut Context<Self>) {
         self.searching = Some(kind);
         let reply = request(&self.backend, move |respond| {
             BackendCommand::SearchCatalog {
                 query,
-                kind: match kind {
-                    SearchKind::Tracks => ResultKind::Tracks,
-                    SearchKind::Playlists => ResultKind::Playlists,
-                },
+                kind: kind.backend(),
                 respond,
             }
         });
@@ -239,14 +323,9 @@ impl SearchPage {
                 page.request = None;
                 page.searching = None;
                 match result {
-                    Ok((tracks, playlists)) => {
-                        if kind == SearchKind::Tracks {
-                            page.loaded[search_slot(SearchKind::Tracks)] = true;
-                            page.tracks = tracks.into();
-                        } else {
-                            page.loaded[search_slot(SearchKind::Playlists)] = true;
-                            page.playlists = playlists.into();
-                        }
+                    Ok(results) => {
+                        page.loaded[search_slot(kind)] = true;
+                        page.store(results);
                         page.error = None;
                         cx.emit(PageEvent::Loaded);
                     }
@@ -260,6 +339,26 @@ impl SearchPage {
         }));
     }
 
+    fn store(&mut self, results: crate::backend::SearchResults) {
+        use crate::backend::SearchResults;
+        match results {
+            SearchResults::Tracks(tracks) => self.tracks = tracks.into(),
+            SearchResults::Playlists(playlists) => self.playlists = playlists.into(),
+            SearchResults::Artists(artists) => {
+                self.entities[search_slot(SearchKind::Artists)] =
+                    artists.into_iter().map(ResultItem::artist).collect();
+            }
+            SearchResults::Albums(albums) => {
+                self.entities[search_slot(SearchKind::Albums)] =
+                    albums.into_iter().map(ResultItem::album).collect();
+            }
+            SearchResults::Podcasts(shows) => {
+                self.entities[search_slot(SearchKind::Podcasts)] =
+                    shows.into_iter().map(ResultItem::podcast).collect();
+            }
+        }
+    }
+
     /// Takes down any open row menu, for a route change no click drove.
     pub(super) fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.track_list.update(cx, |list, cx| list.close_menu(cx));
@@ -270,7 +369,8 @@ impl SearchPage {
         self.results_query.clear();
         self.tracks = Arc::default();
         self.playlists = Arc::default();
-        self.loaded = [false; 2];
+        self.entities = Default::default();
+        self.loaded = [false; 5];
         self.searching = None;
         self.error = None;
         cx.notify();
@@ -857,34 +957,50 @@ impl Render for SearchPage {
         let palette = appearance::Appearance::palette(cx);
         let kind = self.kind;
         let query = self.query.clone();
-        let tracks = self.tracks.clone();
-        let playlists = self.playlists.clone();
         let searching = self.searching == Some(kind);
-        let loaded = self.loaded[search_slot(kind)];
-        let results = if self.error.is_some() {
-            components::empty_state(palette, "Unable to search Spotify").into_any_element()
-        } else if kind == SearchKind::Tracks && !tracks.is_empty() {
-            let list_id = (ElementId::from("search-tracks"), self.results_query.clone());
+        let slot = search_slot(kind);
+        let loaded = self.loaded[slot];
+        let list_id = |name: &'static str| (ElementId::from(name), self.results_query.clone());
+        let results = if let Some(error) = self.error.clone() {
+            components::error_state(
+                palette,
+                "retry-search",
+                "Unable to search Spotify",
+                error,
+                cx.listener(|this, _, _, cx| this.retry(cx)),
+            )
+            .into_any_element()
+        } else if kind == SearchKind::Tracks && !self.tracks.is_empty() {
+            let (id, tracks) = (list_id("search-tracks"), self.tracks.clone());
             self.track_list
-                .update(cx, |list, cx| list.show(list_id, tracks, cx));
+                .update(cx, |list, cx| list.show(id, tracks, cx));
             self.track_list.clone().into_any_element()
-        } else if kind == SearchKind::Playlists && !playlists.is_empty() {
-            let list_id = (
-                ElementId::from("search-playlists"),
-                self.results_query.clone(),
-            );
+        } else if kind == SearchKind::Playlists && !self.playlists.is_empty() {
+            let (id, playlists) = (list_id("search-playlists"), self.playlists.clone());
             self.playlist_list
-                .update(cx, |list, cx| list.show(list_id, playlists, cx));
+                .update(cx, |list, cx| list.show(id, playlists, cx));
             self.playlist_list.clone().into_any_element()
+        } else if !self.entities[slot].is_empty() {
+            let (id, items) = (list_id(kind.tab_id()), self.entities[slot].clone());
+            self.result_list
+                .update(cx, |list, cx| list.show(id, items, cx));
+            self.result_list.clone().into_any_element()
         } else {
             let message = match (loaded, searching) {
-                (true, _) if kind == SearchKind::Tracks => "No tracks found",
-                (true, _) => "No playlists found",
+                (true, _) => kind.nothing_found(),
                 (_, true) => "Searching Spotify…",
-                _ => "Press Return to search",
+                _ => "Type to search Spotify",
             };
             components::empty_state(palette, message).into_any_element()
         };
+
+        let mut tabs = div().flex().flex_wrap().gap_2().mb_5();
+        for tab in SearchKind::ALL {
+            tabs = tabs.child(
+                components::pill(palette, tab.tab_id(), tab.label(), kind == tab)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_kind(tab, cx))),
+            );
+        }
 
         components::page("search-page")
             .pt_3()
@@ -893,34 +1009,7 @@ impl Render for SearchPage {
                 "Search results",
                 format!("Results for {query}"),
             ))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .mb_5()
-                    .child(
-                        components::pill(
-                            palette,
-                            "tab-tracks",
-                            "Tracks",
-                            kind == SearchKind::Tracks,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.set_kind(SearchKind::Tracks, cx)),
-                        ),
-                    )
-                    .child(
-                        components::pill(
-                            palette,
-                            "tab-playlists",
-                            "Playlists",
-                            kind == SearchKind::Playlists,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.set_kind(SearchKind::Playlists, cx)),
-                        ),
-                    ),
-            )
+            .child(tabs)
             .child(results)
     }
 }
@@ -956,7 +1045,10 @@ impl Render for PlaylistPage {
             |playlist| {
                 (
                     playlist.name.clone(),
-                    format!("Spotify playlist · {} tracks", playlist.track_count),
+                    format!(
+                        "Spotify playlist · {}",
+                        count_label(playlist.track_count as usize, "song", "songs")
+                    ),
                 )
             },
         );
@@ -965,8 +1057,18 @@ impl Render for PlaylistPage {
             .as_ref()
             .and_then(|playlist| playlist.artwork_url.clone());
         let list = if let Some(error) = self.error.as_deref() {
-            components::empty_state(palette, format!("Unable to load playlist: {error}"))
-                .into_any_element()
+            components::error_state(
+                palette,
+                "retry-playlist",
+                "Unable to load playlist",
+                error.to_owned(),
+                cx.listener(|this, _, _, cx| {
+                    if let Some(playlist) = this.selected.clone() {
+                        this.open(playlist, cx);
+                    }
+                }),
+            )
+            .into_any_element()
         } else if let Some(playlist) = self.selected.as_ref().filter(|_| !tracks.is_empty()) {
             let list_id = (
                 ElementId::from("playlist-tracks"),
@@ -1023,7 +1125,17 @@ impl Render for PlaylistPage {
                                             } else {
                                                 RiddimIcon::Pin
                                             },
+                                            if pinned {
+                                                "Unpin from sidebar"
+                                            } else {
+                                                "Pin to sidebar"
+                                            },
                                         )
+                                        .aria_toggled(if pinned {
+                                            gpui_kit::Toggled::True
+                                        } else {
+                                            gpui_kit::Toggled::False
+                                        })
                                         .bg(rgb(if pinned {
                                             palette.selection
                                         } else {
@@ -1104,7 +1216,10 @@ impl Render for ArtistPage {
             .and_then(|artist| artist.source_id.clone())
             .unwrap_or_default();
         let detail = if self.fetch.loaded && self.fetch.error.is_none() {
-            format!("Spotify artist · {} releases", self.albums.len())
+            format!(
+                "Spotify artist · {}",
+                count_label(self.albums.len(), "release", "releases")
+            )
         } else {
             "Spotify artist".to_owned()
         };
@@ -1112,8 +1227,18 @@ impl Render for ArtistPage {
         let tracks = self.tracks.clone();
         let albums = self.albums.clone();
         let content = if let Some(error) = self.fetch.error.as_ref() {
-            components::empty_state(palette, format!("Unable to load artist: {error}"))
-                .into_any_element()
+            components::error_state(
+                palette,
+                "retry-artist",
+                "Unable to load artist",
+                error.clone(),
+                cx.listener(|this, _, _, cx| {
+                    if let Some(artist) = this.reference.clone() {
+                        this.open(artist, cx);
+                    }
+                }),
+            )
+            .into_any_element()
         } else if !self.fetch.loaded {
             components::empty_state(palette, "Loading artist…").into_any_element()
         } else if section == ArtistSection::Popular && !tracks.is_empty() {
@@ -1122,7 +1247,7 @@ impl Render for ArtistPage {
                 .update(cx, |list, cx| list.show(list_id, tracks, cx));
             self.track_list.clone().into_any_element()
         } else if section == ArtistSection::Popular {
-            components::empty_state(palette, "No popular tracks available").into_any_element()
+            components::empty_state(palette, "No popular songs available").into_any_element()
         } else if albums.is_empty() {
             components::empty_state(palette, "No releases available").into_any_element()
         } else {
@@ -1214,7 +1339,7 @@ impl Render for AlbumPage {
                     details.push(year.to_owned());
                 }
                 if let Some(track_count) = album.track_count {
-                    details.push(format!("{track_count} tracks"));
+                    details.push(count_label(track_count as usize, "song", "songs"));
                 }
                 details.join(" · ")
             },
@@ -1222,8 +1347,18 @@ impl Render for AlbumPage {
         let tracks = self.tracks.clone();
         let loaded = self.fetch.loaded;
         let list = if let Some(error) = self.fetch.error.as_ref() {
-            components::empty_state(palette, format!("Unable to load album: {error}"))
-                .into_any_element()
+            components::error_state(
+                palette,
+                "retry-album",
+                "Unable to load album",
+                error.clone(),
+                cx.listener(|this, _, _, cx| {
+                    if let Some(album) = this.reference.clone() {
+                        this.open(album, cx);
+                    }
+                }),
+            )
+            .into_any_element()
         } else if !tracks.is_empty() {
             let source_id = self
                 .reference
@@ -1235,7 +1370,7 @@ impl Render for AlbumPage {
                 .update(cx, |list, cx| list.show(list_id, tracks.clone(), cx));
             self.track_list.clone().into_any_element()
         } else if loaded {
-            components::empty_state(palette, "This album has no playable tracks").into_any_element()
+            components::empty_state(palette, "This album has no playable songs").into_any_element()
         } else {
             components::empty_state(palette, "Loading album…").into_any_element()
         };
@@ -1354,7 +1489,7 @@ impl Render for ShowPage {
             .as_ref()
             .map(|show| show.name.clone())
             .or_else(|| self.reference.as_ref().map(|show| show.name.clone()))
-            .unwrap_or_else(|| SharedString::new_static("Show"));
+            .unwrap_or_else(|| SharedString::new_static("Podcast"));
         let artwork_url = self
             .show
             .as_ref()
@@ -1368,15 +1503,25 @@ impl Render for ShowPage {
             || "Spotify podcast".to_owned(),
             |show| {
                 let mut details = vec![show.publisher.as_str().to_owned()];
-                details.push(format!("{} episodes", self.tracks.len()));
+                details.push(count_label(self.tracks.len(), "episode", "episodes"));
                 details.join(" · ")
             },
         );
         let tracks = self.tracks.clone();
         let loaded = self.fetch.loaded;
         let list = if let Some(error) = self.fetch.error.as_ref() {
-            components::empty_state(palette, format!("Unable to load show: {error}"))
-                .into_any_element()
+            components::error_state(
+                palette,
+                "retry-podcast",
+                "Unable to load podcast",
+                error.clone(),
+                cx.listener(|this, _, _, cx| {
+                    if let Some(show) = this.reference.clone() {
+                        this.open(show, cx);
+                    }
+                }),
+            )
+            .into_any_element()
         } else if !tracks.is_empty() {
             let source_id = self
                 .reference
@@ -1388,7 +1533,7 @@ impl Render for ShowPage {
                 .update(cx, |list, cx| list.show(list_id, tracks.clone(), cx));
             self.track_list.clone().into_any_element()
         } else if loaded {
-            components::empty_state(palette, "This show has no playable episodes")
+            components::empty_state(palette, "This podcast has no playable episodes")
                 .into_any_element()
         } else {
             components::empty_state(palette, "Loading episodes…").into_any_element()

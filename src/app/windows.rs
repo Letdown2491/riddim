@@ -155,8 +155,15 @@ pub(super) fn ensure_onboarding_window(cx: &mut App) {
 }
 
 /// Centered over the main window when one is open, otherwise on the display.
+/// Shrunk to fit a small display, leaving a margin; the form scrolls when
+/// the window is shorter than its content.
 fn onboarding_bounds(cx: &mut App) -> Bounds<Pixels> {
-    let onboarding_size = size(px(1140.), px(720.));
+    let mut onboarding_size = size(px(1140.), px(720.));
+    if let Some(display) = cx.primary_display() {
+        let available = display.bounds().size;
+        onboarding_size.width = onboarding_size.width.min(available.width * 0.92);
+        onboarding_size.height = onboarding_size.height.min(available.height * 0.88);
+    }
     let main_bounds = services::AppServices::main_window(cx)
         .and_then(|handle| handle.update(cx, |_, window, _| window.bounds()).ok());
     match main_bounds {
@@ -375,6 +382,7 @@ impl Render for OnboardingWindow {
             components::action_notice_banner(
                 palette,
                 message,
+                None,
                 cx.listener(|this, _, _, cx| {
                     this.action_notice = None;
                     cx.notify();

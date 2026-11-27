@@ -144,12 +144,44 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k", OpenSearch, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-,", OpenSettings, Some(WORKSPACE_KEY_CONTEXT)),
+        KeyBinding::new("cmd-[", NavigateBack, Some(WORKSPACE_KEY_CONTEXT)),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-k", OpenSearch, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-,", OpenSettings, Some(WORKSPACE_KEY_CONTEXT)),
+        KeyBinding::new("alt-left", NavigateBack, Some(WORKSPACE_KEY_CONTEXT)),
+    ]);
+    // Transport and library shortcuts. They step aside for a text field,
+    // where the same chords move the caret by word or line.
+    let outside_input = format!("{WORKSPACE_KEY_CONTEXT} && !{INPUT_KEY_CONTEXT}");
+    let outside_input = Some(outside_input.as_str());
+    // The primary modifier, chosen at compile time: bindings take static
+    // keystroke strings.
+    macro_rules! primary {
+        ($key:literal) => {
+            if cfg!(target_os = "macos") {
+                concat!("cmd-", $key)
+            } else {
+                concat!("ctrl-", $key)
+            }
+        };
+    }
+    cx.bind_keys([
+        KeyBinding::new(primary!("right"), NextTrack, outside_input),
+        KeyBinding::new(primary!("left"), PreviousTrack, outside_input),
+        KeyBinding::new(primary!("up"), VolumeUp, outside_input),
+        KeyBinding::new(primary!("down"), VolumeDown, outside_input),
+        KeyBinding::new(primary!("shift-down"), ToggleMute, outside_input),
+        KeyBinding::new(primary!("s"), LikeCurrentTrack, outside_input),
+        KeyBinding::new(primary!("u"), ToggleQueue, outside_input),
+        KeyBinding::new("left", VolumeDown, Some(VOLUME_KEY_CONTEXT)),
+        KeyBinding::new("down", VolumeDown, Some(VOLUME_KEY_CONTEXT)),
+        KeyBinding::new("right", VolumeUp, Some(VOLUME_KEY_CONTEXT)),
+        KeyBinding::new("up", VolumeUp, Some(VOLUME_KEY_CONTEXT)),
     ]);
     cx.bind_keys([
         KeyBinding::new("escape", DismissOverlay, Some(WORKSPACE_KEY_CONTEXT)),

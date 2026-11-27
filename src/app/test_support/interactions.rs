@@ -1925,3 +1925,173 @@ fn position_ticks_wake_the_progress_entity_not_every_player_observer() {
     assert_eq!(progress_notified.get(), 1);
     assert_eq!(player_notified.get(), 0);
 }
+
+#[test]
+fn transport_shortcuts_skip_and_change_the_volume() {
+    let mut fixture = Fixture::new(false);
+    fixture.press(&format!("{}-right", primary_modifier()));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("next shortcut"),
+        BackendCommand::Next
+    ));
+    fixture.press(&format!("{}-left", primary_modifier()));
+    assert!(matches!(
+        fixture
+            .backend
+            .commands
+            .try_recv()
+            .expect("previous shortcut"),
+        BackendCommand::Previous
+    ));
+    let before = fixture.update(|_, cx| services::AppServices::player(cx).read(cx).volume());
+    fixture.press(&format!("{}-up", primary_modifier()));
+    let after = fixture.update(|_, cx| services::AppServices::player(cx).read(cx).volume());
+    assert!(
+        (after - (before + crate::app::VOLUME_STEP)).abs() < 1e-6,
+        "{before} -> {after}"
+    );
+    // The level itself rides the backend's volume channel.
+    assert!((*fixture.backend.volume.borrow() - after).abs() < 1e-6);
+    fixture.no_commands_beyond_preferences();
+}
+
+#[test]
+fn arrow_keys_change_the_volume_once_the_slider_has_focus() {
+    let mut fixture = Fixture::new(false);
+    fixture.tab_to("volume-slider");
+    let before = fixture.update(|_, cx| services::AppServices::player(cx).read(cx).volume());
+    fixture.press("left");
+    let after = fixture.update(|_, cx| services::AppServices::player(cx).read(cx).volume());
+    assert!(
+        (after - (before - crate::app::VOLUME_STEP)).abs() < 1e-6,
+        "{before} -> {after}"
+    );
+    // The slider's arrows are its own: they do not also skip tracks.
+    fixture.no_commands_beyond_preferences();
+}
+
+#[test]
+fn logout_asks_first_and_cancel_keeps_the_session() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| window.click("account", cx));
+    fixture.update(|window, cx| window.click("account-logout", cx));
+    fixture.update(|window, _| assert!(window.try_find("confirm-logout").is_some()));
+    fixture.no_commands();
+
+    fixture.update(|window, cx| window.click("cancel-logout", cx));
+    fixture.update(|window, _| assert!(window.try_find("confirm-logout").is_none()));
+    fixture.no_commands();
+
+    fixture.update(|window, cx| window.click("account", cx));
+    fixture.update(|window, cx| window.click("account-logout", cx));
+    fixture.update(|window, cx| window.click("confirm-logout", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("logout"),
+        BackendCommand::Logout { .. }
+    ));
+}
+
+#[test]
+fn a_removed_queue_track_comes_back_with_undo() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, cx| window.hover(("queue-track", 1usize), cx));
+    fixture.update(|window, cx| window.click(("queue-actions", 1usize), cx));
+    fixture.update(|window, cx| window.click(("queue-menu-remove", 1usize), cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("queue remove"),
+        BackendCommand::RemoveFromQueue { index: 1 }
+    ));
+
+    fixture.update(|window, cx| window.click("undo-action-notice", cx));
+    match fixture.backend.commands.try_recv().expect("queue restore") {
+        BackendCommand::RestoreQueueTrack { index, track } => {
+            assert_eq!(index, 1);
+            assert_eq!(track.source_id, "track-2");
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+    fixture.update(|window, _| assert!(window.try_find("undo-action-notice").is_none()));
+    fixture.no_commands();
+}
+
+#[test]
+fn clearing_the_queue_can_be_undone() {
+    let mut fixture = Fixture::new(false);
+    open_queue_with_three_upcoming(&mut fixture);
+
+    fixture.update(|window, cx| window.click("clear-queue", cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("queue clear"),
+        BackendCommand::ClearQueue
+    ));
+    fixture.update(|window, cx| window.click("undo-action-notice", cx));
+    match fixture.backend.commands.try_recv().expect("queue restore") {
+        BackendCommand::RestoreQueue(tracks) => {
+            let ids: Vec<_> = tracks
+                .iter()
+                .map(|track| track.source_id.as_str())
+                .collect();
+            assert_eq!(ids, ["track-1", "track-2", "track-3"]);
+        }
+        command => panic!("unexpected command: {command:?}"),
+    }
+}
+
+#[test]
+fn clicking_the_current_row_pauses_instead_of_restarting_it() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| window.click(("spotify-track", 1usize), cx));
+    assert!(matches!(
+        fixture.backend.commands.try_recv().expect("play from row"),
+        BackendCommand::PlayContext { .. }
+    ));
+    fixture.update(|_, cx| {
+        services::AppServices::player(cx).update(cx, |player, cx| {
+            player.handle_backend_event(
+                BackendEvent::PlaybackSnapshotLoaded {
+                    current: track(1),
+                    next: vec![track(2)],
+                    position_ms: 0,
+                },
+                cx,
+            );
+        });
+    });
+    fixture.no_commands_beyond_preferences();
+    fixture.update(|window, cx| window.click(("spotify-track", 1usize), cx));
+    assert!(matches!(
+        fixture
+            .backend
+            .commands
+            .try_recv()
+            .expect("toggle from row"),
+        BackendCommand::Resume | BackendCommand::Pause
+    ));
+}
+
+#[test]
+fn typing_a_query_searches_once_typing_pauses() {
+    let mut fixture = Fixture::new(false);
+    fixture.update(|window, cx| window.press(&format!("{}-k", primary_modifier()), cx));
+    fixture.update(|window, cx| window.input("Blue", cx));
+    fixture.no_commands();
+    fixture
+        .cx
+        .advance_clock(std::time::Duration::from_millis(500));
+    settle(&mut fixture.cx, fixture.window.into());
+    // Held, so the search stays in flight: a dropped reply reads as a
+    // failure, which Return would rightly retry.
+    let _pending = match fixture.backend.commands.try_recv().expect("live search") {
+        BackendCommand::SearchCatalog { query, respond, .. } => {
+            assert_eq!(query, "Blue");
+            respond
+        }
+        command => panic!("unexpected command: {command:?}"),
+    };
+    assert_eq!(fixture.route(), Route::Search);
+    // Return on the query already showing does not fetch it again.
+    fixture.update(|window, cx| window.press("enter", cx));
+    fixture.no_commands();
+}

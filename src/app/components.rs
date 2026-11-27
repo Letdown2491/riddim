@@ -158,10 +158,14 @@ pub(super) fn link(
         .focus_visible(|style| style.underline().text_color(rgb(palette.text_primary)))
 }
 
+/// A click handler chosen at runtime, for a control that may be absent.
+pub(super) type ClickHandler = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
 /// The transient banner for things that finished without a page to say so.
 pub(super) fn action_notice_banner(
     palette: RiddimPalette,
     message: SharedString,
+    on_undo: Option<ClickHandler>,
     on_dismiss: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     deferred(
@@ -185,11 +189,28 @@ pub(super) fn action_notice_banner(
             .text_size(tokens::BODY_TEXT)
             .text_color(rgb(palette.text_primary))
             .child(div().flex_1().child(message))
+            .when_some(on_undo, |banner, on_undo| {
+                banner.child(
+                    flush_button(palette, "undo-action-notice")
+                        .test_support()
+                        .h_8()
+                        .px_2p5()
+                        .rounded_lg()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Undo")
+                        .on_click(on_undo),
+                )
+            })
             .child(
-                icon_button(palette, "dismiss-action-notice", RiddimIcon::Close)
-                    .size_8()
-                    .test_support()
-                    .on_click(on_dismiss),
+                icon_button(
+                    palette,
+                    "dismiss-action-notice",
+                    RiddimIcon::Close,
+                    "Dismiss",
+                )
+                .size_8()
+                .test_support()
+                .on_click(on_dismiss),
             ),
     )
     .into_any_element()
@@ -242,21 +263,25 @@ fn pill_surface(palette: RiddimPalette, frame: Stateful<Div>, primary: bool) -> 
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
 }
 
+/// A round icon-only button. `label` is its name: screen readers announce it
+/// and the pointer sees it as a tooltip, since the glyph alone says neither.
 pub(super) fn icon_button(
     palette: RiddimPalette,
     id: impl Into<ElementId>,
     glyph: RiddimIcon,
+    label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    icon_button_sized(palette, id, glyph, tokens::CONTROL_ICON)
+    icon_button_sized(palette, id, glyph, label, tokens::CONTROL_ICON)
 }
 
 pub(super) fn icon_button_sized(
     palette: RiddimPalette,
     id: impl Into<ElementId>,
     glyph: RiddimIcon,
+    label: impl Into<SharedString>,
     size: Rems,
 ) -> Stateful<Div> {
-    button(palette, id)
+    labelled(button(palette, id), label)
         .size_10()
         .flex_none()
         .rounded_full()
@@ -266,6 +291,17 @@ pub(super) fn icon_button_sized(
         .child(icon(glyph, size, palette.text_primary))
 }
 
+/// Names a control that shows only a glyph: an accessible label for screen
+/// readers and the same words as a hover tooltip.
+pub(super) fn labelled(element: Stateful<Div>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    element
+        .aria_label(label.clone())
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+        })
+}
+
 pub(super) fn menu_item(
     palette: RiddimPalette,
     id: impl Into<ElementId>,
@@ -273,8 +309,10 @@ pub(super) fn menu_item(
     label: &'static str,
     destructive: bool,
 ) -> Stateful<Div> {
+    // `danger` is a signal colour for borders; as menu text it falls under
+    // 4.5:1 on the hover fill, so destructive labels use `destructive`.
     let color = if destructive {
-        palette.danger
+        palette.destructive
     } else {
         palette.text
     };
@@ -385,6 +423,50 @@ pub(super) fn empty_state(palette: RiddimPalette, text: impl Into<SharedString>)
         .border_color(rgb(palette.border))
         .text_color(rgb(palette.text_muted))
         .child(text.into())
+}
+
+/// A failed load: what failed, the reason underneath in smaller type, and a
+/// way to try again without leaving the page.
+pub(super) fn error_state(
+    palette: RiddimPalette,
+    id: impl Into<ElementId>,
+    headline: &'static str,
+    reason: impl Into<SharedString>,
+    on_retry: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .p_6()
+        .rounded(tokens::PANEL_RADIUS)
+        .border_1()
+        .border_color(rgb(palette.border))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(rgb(palette.text_primary))
+                        .child(headline),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .text_size(tokens::BODY_TEXT)
+                        .text_color(rgb(palette.text_muted))
+                        .child(reason.into()),
+                ),
+        )
+        .child(
+            settings_button(palette, id, "Try again")
+                .test_support()
+                .flex_none()
+                .on_click(on_retry),
+        )
 }
 
 pub(super) fn artwork(

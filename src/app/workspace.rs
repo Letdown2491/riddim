@@ -10,6 +10,14 @@ pub(super) struct Workspace {
     pub(super) router: Router,
     pub(super) last_error: Option<SharedString>,
     pub(super) action_notice: Option<SharedString>,
+    /// What the notice's Undo button takes back, keyed by the notice it was
+    /// raised with: a newer notice replaces the message, and the stale undo
+    /// stops showing.
+    pub(super) undo: Option<(SharedString, Undo)>,
+    /// The search that runs once typing pauses. A keystroke replaces it.
+    pub(super) live_search: Option<gpui_kit::Task<()>>,
+    /// The log-out question is on screen.
+    pub(super) logout_confirmation_open: bool,
     pub(super) radio_request_id: u64,
     pub(super) pending_radio_request: Option<u64>,
     pub(super) player: Entity<player::Player>,
@@ -60,6 +68,24 @@ impl Workspace {
                 cx.notify();
             },
         ));
+        subscriptions.push(
+            cx.subscribe(&player, |this, _, edit: &player::QueueEdit, cx| {
+                let (notice, undo) = match edit {
+                    player::QueueEdit::Removed { index, track } => (
+                        SharedString::new_static("Removed from queue"),
+                        Undo::RestoreQueueTrack {
+                            index: *index,
+                            track: (**track).clone(),
+                        },
+                    ),
+                    player::QueueEdit::Cleared(tracks) => (
+                        SharedString::new_static("Queue cleared"),
+                        Undo::RestoreQueue(tracks.clone()),
+                    ),
+                };
+                this.show_undoable_notice(notice, undo, cx);
+            }),
+        );
         let session = services::AppServices::session(cx);
         subscriptions.push(cx.subscribe_in(
             &session,
@@ -73,6 +99,15 @@ impl Workspace {
             cx.subscribe(&library, |this, _, _: &library::LibraryLoaded, cx| {
                 this.last_error = None;
                 cx.notify();
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&library, |this, _, library::TrackUnliked(track), cx| {
+                this.show_undoable_notice(
+                    SharedString::new_static("Removed from Liked Songs"),
+                    Undo::Relike(track.clone()),
+                    cx,
+                );
             }),
         );
         let backend = services::AppServices::backend(cx);
@@ -169,6 +204,7 @@ impl Workspace {
                     let query = query.clone();
                     this.search
                         .update(cx, |search, cx| search.set_query(query, cx));
+                    this.schedule_live_search(cx);
                 }
                 ToolbarEvent::SubmitSearch => this.submit_search(cx),
                 ToolbarEvent::Navigate(route) => this.navigate(*route, cx),
@@ -178,7 +214,10 @@ impl Workspace {
                         .update(cx, |session, cx| session.set_connecting(cx));
                     this.authenticate(cx);
                 }
-                ToolbarEvent::Logout => this.logout(cx),
+                ToolbarEvent::Logout => {
+                    this.logout_confirmation_open = true;
+                    cx.notify();
+                }
                 ToolbarEvent::MenuOpened => this.close_queue(cx),
             },
         ));
@@ -216,6 +255,9 @@ impl Workspace {
             router: Router::new(),
             last_error: None,
             action_notice: None,
+            logout_confirmation_open: false,
+            undo: None,
+            live_search: None,
             radio_request_id: 0,
             pending_radio_request: None,
             player,
@@ -311,11 +353,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let message = self.action_notice.clone()?;
+        let undoable = self
+            .undo
+            .as_ref()
+            .is_some_and(|(notice, _)| *notice == message);
         Some(components::action_notice_banner(
             palette,
             message,
+            undoable.then(|| {
+                Box::new(cx.listener(|this, _, _, cx| this.undo(cx))) as components::ClickHandler
+            }),
             cx.listener(|this, _, _, cx| {
                 this.action_notice = None;
+                this.undo = None;
                 cx.notify();
             }),
         ))
@@ -384,6 +434,18 @@ impl Workspace {
         )
     }
 
+    fn logout_confirmation(&self, palette: RiddimPalette, cx: &mut Context<Self>) -> Div {
+        chrome::logout_confirmation(
+            palette,
+            cx.listener(|this, _, _, cx| this.cancel_logout(cx)),
+            cx.listener(|this, _, _, cx| {
+                this.logout_confirmation_open = false;
+                this.logout(cx);
+                cx.notify();
+            }),
+        )
+    }
+
     fn app_change_confirmation(&self, palette: RiddimPalette, cx: &mut Context<Self>) -> Div {
         chrome::spotify_app_change_confirmation(
             palette,
@@ -391,6 +453,49 @@ impl Workspace {
             cx.listener(|this, _, _, cx| this.cancel_spotify_app_change(cx)),
             cx.listener(|this, _, _, cx| this.confirm_spotify_app_change(cx)),
         )
+    }
+}
+
+/// An edit the action notice can take back.
+pub(super) enum Undo {
+    RestoreQueueTrack {
+        index: usize,
+        track: model::Track,
+    },
+    RestoreQueue(Vec<model::Track>),
+    /// Saves the track again. Spotify dates the save anew, so it returns at
+    /// the top of Liked Songs rather than where it was.
+    Relike(model::Track),
+}
+
+impl Workspace {
+    fn show_undoable_notice(&mut self, notice: SharedString, undo: Undo, cx: &mut Context<Self>) {
+        self.action_notice = Some(notice.clone());
+        self.undo = Some((notice, undo));
+        cx.notify();
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some((_, undo)) = self.undo.take() else {
+            return;
+        };
+        self.action_notice = None;
+        match undo {
+            Undo::RestoreQueueTrack { index, track } => {
+                self.player.update(cx, |player, cx| {
+                    player.restore_queue_track(index, track, cx)
+                });
+            }
+            Undo::RestoreQueue(tracks) => {
+                self.player
+                    .update(cx, |player, cx| player.restore_queue(tracks, cx));
+            }
+            Undo::Relike(track) => {
+                services::AppServices::library(cx)
+                    .update(cx, |library, cx| library.set_track_liked(track, true, cx));
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -426,6 +531,31 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::dismiss_overlay))
             .on_action(cx.listener(Self::toggle_playback))
+            .on_action(cx.listener(|this, _: &NextTrack, _, cx| {
+                this.player.update(cx, |player, cx| player.next(cx));
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTrack, _, cx| {
+                this.player.update(cx, |player, cx| player.previous(cx));
+            }))
+            .on_action(cx.listener(|this, _: &VolumeUp, _, cx| {
+                this.player
+                    .update(cx, |player, cx| player.step_volume(VOLUME_STEP, cx));
+            }))
+            .on_action(cx.listener(|this, _: &VolumeDown, _, cx| {
+                this.player
+                    .update(cx, |player, cx| player.step_volume(-VOLUME_STEP, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
+                this.player.update(cx, |player, cx| player.toggle_mute(cx));
+            }))
+            .on_action(cx.listener(Self::like_current_track))
+            .on_action(cx.listener(Self::toggle_queue))
+            .on_action(cx.listener(Self::navigate_back))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Navigate(gpui_kit::NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.navigate_back(&NavigateBack, window, cx)),
+            )
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, window, cx| {
                     this.player.update(cx, |player, cx| {
@@ -493,6 +623,10 @@ impl Render for Workspace {
             .when(app_change_open, |root| {
                 root.child(deferred(self.app_change_confirmation(palette, cx)))
             })
+            .when(
+                self.logout_confirmation_open && self.session.read(cx).is_ready(),
+                |root| root.child(deferred(self.logout_confirmation(palette, cx))),
+            )
             .when(self.picker.read(cx).is_open(), |root| {
                 root.child(deferred(self.picker.clone().into_any_element()))
             })
