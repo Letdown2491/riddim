@@ -1,6 +1,7 @@
 mod app;
 pub mod backend;
 mod credential_worker;
+mod credentials;
 pub mod lifecycle;
 pub mod model;
 mod oauth_callback;

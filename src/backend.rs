@@ -32,6 +32,10 @@ const CONTROL_CAPACITY: usize = 8;
 
 /// How many recently played tracks a local-state broadcast carries.
 const RECENT_TRACKS_LIMIT: usize = 100;
+/// How long the daemon link may stay down before the backend replaces the
+/// session. This is longer than the Soloist client's 30s maximum backoff,
+/// so the client always gets a full-length retry first.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(45);
 
 struct AuthorizationSuccess {
     playback: Option<PlaybackConnectionRequest>,
@@ -211,13 +215,18 @@ impl BlockingStore {
         self.call(|store| store.clear_playback_state()).await
     }
 
+    /// Persists the queue snapshot. The queue is serialized here, so only
+    /// the JSON string crosses to the storage thread, not a copy of every
+    /// track.
     async fn set_playback_state(
         &self,
-        tracks: Vec<Track>,
+        tracks: &[Track],
         index: usize,
         position_ms: u32,
     ) -> Result<()> {
-        self.call(move |store| store.set_playback_state(&tracks, index, position_ms))
+        anyhow::ensure!(index < tracks.len(), "playback index is out of bounds");
+        let tracks_json = serde_json::to_string(tracks)?;
+        self.call(move |store| store.set_playback_state_json(&tracks_json, index, position_ms))
             .await
     }
 
@@ -698,7 +707,14 @@ impl Backend {
         let thread = thread::Builder::new()
             .name("riddim-backend".to_owned())
             .spawn(move || {
-                let runtime = tokio::runtime::Runtime::new().expect("could not start Tokio");
+                // Two workers are plenty for a remote control. The default is one
+                // per CPU core, all idle while music plays.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("riddim-backend-worker")
+                    .enable_all()
+                    .build()
+                    .expect("could not start Tokio");
                 let acknowledged = runtime.block_on(run(
                     command_receiver,
                     control_receiver,
@@ -1016,10 +1032,11 @@ async fn run(
                 // beat before its queue is materialized; ask again until the
                 // upcoming list shows up, or the drawer sits empty until the
                 // next queue mutation.
-                if worker.queue.context.is_some() && worker.queue.tracks.len() <= 1 {
-                    if let Ok(player) = worker.connected_player() {
-                        player.refresh_queue();
-                    }
+                if worker.queue.context.is_some()
+                    && worker.queue.tracks.len() <= 1
+                    && let Ok(player) = worker.connected_player()
+                {
+                    player.refresh_queue();
                 }
                 continue;
             }
@@ -1771,9 +1788,12 @@ impl Worker {
             self.add_to_daemon_queue(track).await;
             return Ok(());
         }
-        let mut updated_tracks = self.queue.tracks.clone();
-        updated_tracks.insert(index + 1, track);
-        self.replace_queue(updated_tracks, index).await
+        self.queue.tracks.insert(index + 1, track);
+        if let Err(error) = self.persist_queue(index).await {
+            self.queue.tracks.remove(index + 1);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn append_to_queue(&mut self, track: Track) -> Result<()> {
@@ -1782,9 +1802,12 @@ impl Worker {
             self.add_to_daemon_queue(track).await;
             return Ok(());
         }
-        let mut updated_tracks = self.queue.tracks.clone();
-        updated_tracks.push(track);
-        self.replace_queue(updated_tracks, index).await
+        self.queue.tracks.push(track);
+        if let Err(error) = self.persist_queue(index).await {
+            self.queue.tracks.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Hands a track to the daemon's queue and mirrors it optimistically so
@@ -1831,9 +1854,12 @@ impl Worker {
         }
         let current = self.queue.index.context("Nothing is currently playing")?;
         let absolute = self.drawer_index_to_absolute(index)?;
-        let mut updated_tracks = self.queue.tracks.clone();
-        updated_tracks.remove(absolute);
-        self.replace_queue(updated_tracks, current).await
+        let removed = self.queue.tracks.remove(absolute);
+        if let Err(error) = self.persist_queue(current).await {
+            self.queue.tracks.insert(absolute, removed);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn reorder_queue_track(&mut self, index: usize, up: bool) -> Result<()> {
@@ -1848,18 +1874,23 @@ impl Worker {
         if !up && absolute + 1 == self.queue.tracks.len() {
             return Err(anyhow!("Track at position {} is already last", index));
         }
-        let mut updated_tracks = self.queue.tracks.clone();
-        let track = updated_tracks.remove(absolute);
         let target = if up { absolute - 1 } else { absolute + 1 };
-        updated_tracks.insert(target, track);
-        self.replace_queue(updated_tracks, current).await
+        self.queue.tracks.swap(absolute, target);
+        if let Err(error) = self.persist_queue(current).await {
+            self.queue.tracks.swap(absolute, target);
+            return Err(error);
+        }
+        Ok(())
     }
 
-    async fn replace_queue(&mut self, tracks: Vec<Track>, index: usize) -> Result<()> {
+    /// Persists the queue as it now stands and tells the interface. Queue
+    /// edits change `queue.tracks` in place and undo the change when this
+    /// fails, so a failed save leaves the queue as it was, without copying
+    /// every track for each edit.
+    async fn persist_queue(&mut self, index: usize) -> Result<()> {
         self.store
-            .set_playback_state(tracks.clone(), index, self.queue.position_ms)
+            .set_playback_state(&self.queue.tracks, index, self.queue.position_ms)
             .await?;
-        self.queue.tracks = tracks;
         send_playback_context(
             &self.queue.tracks,
             index,
@@ -2206,7 +2237,7 @@ impl Worker {
         self.queue.ended = false;
         if let Err(error) = self
             .store
-            .set_playback_state(self.queue.tracks.clone(), index, 0)
+            .set_playback_state(&self.queue.tracks, index, 0)
             .await
         {
             send_error(&self.events, error);
@@ -2550,10 +2581,11 @@ impl Worker {
             self.autoplay.fruitless_seed = seed_id;
             return;
         }
-        let mut updated = self.queue.tracks.clone();
-        updated.extend(additions);
+        let original_len = self.queue.tracks.len();
+        self.queue.tracks.extend(additions);
         let ended = self.queue.ended;
-        if let Err(error) = self.replace_queue(updated, index).await {
+        if let Err(error) = self.persist_queue(index).await {
+            self.queue.tracks.truncate(original_len);
             send_error(&self.events, error);
             return;
         }
@@ -2871,6 +2903,11 @@ struct PlaybackConnection {
     reconnect: Option<tokio::task::JoinHandle<Result<Playback>>>,
     connect: Option<tokio::task::JoinHandle<Result<Playback>>>,
     reconnect_pending: bool,
+    /// When the daemon link was first seen down. The Soloist client reconnects
+    /// on its own with backoff. The backend tears the session down only once
+    /// an outage outlasts [`DISCONNECT_GRACE`], so a brief hiccup does not
+    /// kill the daemon (and the audio) under it.
+    disconnected_since: Option<Instant>,
     /// The connect in flight is replacing a dropped session rather than starting
     /// a fresh one, so playback must not be restored on top of it.
     connect_restoring: bool,
@@ -2883,6 +2920,7 @@ struct PlaybackConnection {
 
 impl PlaybackConnection {
     fn disconnect(&mut self) {
+        self.disconnected_since = None;
         if let Some(player) = self.player.take() {
             player.stop();
         }
@@ -2942,6 +2980,7 @@ impl PlaybackConnection {
     ) {
         self.observer = Some(observe_playback(&player, events, daemon_events));
         self.player = Some(player);
+        self.disconnected_since = None;
     }
 
     fn abort_attempts(&mut self) {
@@ -2958,14 +2997,28 @@ impl PlaybackConnection {
         self.connect = Some(tokio::spawn(Playback::connect()));
     }
 
+    /// Whether the live session should be replaced: the Soloist client gave
+    /// up for good, or its own reconnects have not restored the link within
+    /// [`DISCONNECT_GRACE`].
+    fn session_is_dead(&mut self, now: Instant) -> bool {
+        let Some(player) = &self.player else {
+            return false;
+        };
+        if !player.is_running() {
+            return true;
+        }
+        if player.is_connected() {
+            self.disconnected_since = None;
+            return false;
+        }
+        let since = *self.disconnected_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= DISCONNECT_GRACE
+    }
+
     /// Starts a reconnect attempt when the session dropped, unless one is
     /// already in flight.
     fn reconnect_if_dead(&mut self, events: &UnboundedSender<BackendEvent>) {
-        let session_dropped = self.reconnect_pending
-            || self
-                .player
-                .as_ref()
-                .is_some_and(|player| !player.is_connected());
+        let session_dropped = self.reconnect_pending || self.session_is_dead(Instant::now());
         if !session_dropped {
             return;
         }

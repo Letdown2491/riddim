@@ -42,12 +42,22 @@ cargo vendor vendor
 ## Build, install, run (local test)
 
 ```
-flatpak run --command=flatpak-builder org.flatpak.Builder \
-  --user --install --force-clean self/tree \
-  self/packaging/io.github.Letdown2491.riddim.yml
+flatpak run --user --command=sh org.flatpak.Builder -c \
+  'XDG_DATA_HOME="$HOME/.local/share" exec flatpak-builder \
+    --user --install --force-clean self/tree \
+    self/packaging/io.github.Letdown2491.riddim.yml'
 
 flatpak run io.github.Letdown2491.riddim
 ```
+
+The `XDG_DATA_HOME` override matters when the SDK is installed per user.
+flatpak-builder looks runtimes up by running `flatpak` on the host, and that
+call inherits the sandbox's `XDG_DATA_HOME`
+(`~/.var/app/org.flatpak.Builder/data`). Its "user installation" is then an
+empty directory, so only system runtimes are found and the build fails with
+"Unable to find sdk". `flatpak run --env=` cannot override the variable,
+because flatpak forces it for apps. Setting it inside the sandbox, as above,
+works, and it also makes `--install --user` land where the app is installed.
 
 Inside the sandbox the app keeps its state under
 `~/.var/app/io.github.Letdown2491.riddim/` (flatpak's sandboxed HOME), one
@@ -58,8 +68,10 @@ things a bare-metal run exercises differently.
 
 ## Permissions (finish-args, why each exists)
 
-- `--socket=wayland` / `--socket=x11`: windowing (wayland primary, X11
-  fallback), `--device=dri` for Vulkan rendering.
+- `--socket=wayland` / `--socket=fallback-x11`: windowing. Wayland is
+  primary. X11 is granted only when no Wayland session exists, so under
+  Wayland the app gets no X11 socket to read input from. `--device=dri` is
+  for Vulkan rendering.
 - `--share=network`: the Spotify Web API, the OAuth callback server on
   `127.0.0.1:8888`, and the Soloist daemon download.
 - `--socket=pulseaudio`: Soloist speaks the ALSA API; the freedesktop
@@ -70,8 +82,8 @@ things a bare-metal run exercises differently.
   OAuth token and the Soloist API key; nothing is written to plain files.
 - `--own-name=org.mpris.MediaPlayer2.riddim`: MPRIS for media keys and
   Now Playing.
-- `--talk-name=org.freedesktop.portal.Desktop`: portal access for desktop
-  settings (cursor theme, dark mode).
+- No portal grant: `org.freedesktop.portal.*` is reachable from every
+  sandbox, which covers desktop settings (cursor theme, dark mode).
 
 ## Publishing to Orchard
 

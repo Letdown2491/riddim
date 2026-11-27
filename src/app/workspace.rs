@@ -197,13 +197,21 @@ impl Workspace {
                 cx.notify();
             },
         ));
-        let queue_drawer = cx.new(|cx| player_bar::QueueDrawer::new(cx));
+        let queue_drawer = cx.new(player_bar::QueueDrawer::new);
         subscriptions.push(cx.subscribe(
             &queue_drawer,
             |this, _, _: &player_bar::CloseQueue, cx| {
                 this.close_queue(cx);
             },
         ));
+        // The shared models the cached pages and drawer read. Position ticks
+        // are not among them: they notify `Player::progress`, which only the
+        // uncached player bar follows.
+        subscriptions.extend([
+            cx.observe(&player, |this, _, cx| this.invalidate_cached_views(cx)),
+            cx.observe(&library, |this, _, cx| this.invalidate_cached_views(cx)),
+            cx.observe(&session, |this, _, cx| this.invalidate_cached_views(cx)),
+        ]);
         Self {
             router: Router::new(),
             last_error: None,
@@ -256,19 +264,45 @@ impl Workspace {
     }
 
     /// The page for the route the listener is on.
+    /// The routed page. Library and catalog pages are cached views: a frame
+    /// that only moves the player bar (a position tick) reuses them instead
+    /// of rebuilding their lists. They redraw when they notify themselves, or
+    /// when [`Self::invalidate_cached_views`] reports a change in the shared
+    /// models they read. Settings reads app preferences that change without
+    /// such a signal, so it stays uncached. It is cheap and rarely open.
     fn page(&self) -> AnyElement {
+        let cached = |view: AnyView| view.cached(StyleRefinement::default().size_full());
         match self.router.route() {
-            Route::LikedSongs => self.liked_songs.clone().into_any_element(),
-            Route::Recent => self.recent.clone().into_any_element(),
-            Route::Search => self.search.clone().into_any_element(),
-            Route::Playlists => self.playlists.clone().into_any_element(),
-            Route::Playlist => self.playlist.clone().into_any_element(),
-            Route::Artist => self.artist.clone().into_any_element(),
-            Route::Album => self.album.clone().into_any_element(),
-            Route::Shows => self.shows.clone().into_any_element(),
-            Route::Show => self.show.clone().into_any_element(),
+            Route::LikedSongs => cached(self.liked_songs.clone().into()).into_any_element(),
+            Route::Recent => cached(self.recent.clone().into()).into_any_element(),
+            Route::Search => cached(self.search.clone().into()).into_any_element(),
+            Route::Playlists => cached(self.playlists.clone().into()).into_any_element(),
+            Route::Playlist => cached(self.playlist.clone().into()).into_any_element(),
+            Route::Artist => cached(self.artist.clone().into()).into_any_element(),
+            Route::Album => cached(self.album.clone().into()).into_any_element(),
+            Route::Shows => cached(self.shows.clone().into()).into_any_element(),
+            Route::Show => cached(self.show.clone().into()).into_any_element(),
             Route::Settings => self.settings.clone().into_any_element(),
         }
+    }
+
+    /// Marks the cached views dirty after a change in a shared model. A
+    /// model's notify dirties only the window, not the cached views that read
+    /// the model. Without this they would keep showing the old state.
+    fn invalidate_cached_views(&mut self, cx: &mut Context<Self>) {
+        fn dirty<T: 'static>(view: &Entity<T>, cx: &mut Context<Workspace>) {
+            view.update(cx, |_, cx| cx.notify());
+        }
+        dirty(&self.liked_songs, cx);
+        dirty(&self.recent, cx);
+        dirty(&self.search, cx);
+        dirty(&self.playlists, cx);
+        dirty(&self.playlist, cx);
+        dirty(&self.artist, cx);
+        dirty(&self.album, cx);
+        dirty(&self.shows, cx);
+        dirty(&self.show, cx);
+        dirty(&self.queue_drawer, cx);
     }
 
     fn action_notice_banner(
@@ -409,7 +443,7 @@ impl Render for Workspace {
                 gpui_kit::MouseButton::Left,
                 cx.listener(Self::end_volume_drag),
             )
-            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.close_track_menus(cx)))
+            .on_scroll(cx.listener(|this, _, _, cx| this.close_track_menus(cx)))
             .size_full()
             .relative()
             .flex()
@@ -441,7 +475,16 @@ impl Render for Workspace {
                             ),
                     )
                     .when(self.player_bar.read(cx).queue_open(), |root| {
-                        root.child(self.queue_drawer.clone())
+                        root.child(
+                            self.queue_drawer.clone().cached(
+                                StyleRefinement::default()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w(tokens::QUEUE_DRAWER_WIDTH),
+                            ),
+                        )
                     }),
             )
             .child(self.player_bar.clone())

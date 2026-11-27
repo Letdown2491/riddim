@@ -76,6 +76,9 @@ fn apply_dark_mode(dark_mode: bool, cx: &mut App) {
     Theme::update(cx, |theme| {
         apply_palette_to_theme_colors(palette, &mut theme.colors)
     });
+    // The palette is a global that every view reads. A refresh redraws the
+    // cached views too, which otherwise only redraw on their own notify.
+    cx.refresh_windows();
 }
 
 /// Paints the component library's controls with Riddim's roles, so an input,

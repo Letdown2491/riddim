@@ -61,16 +61,20 @@ expires or you sign out.
 ## Where your data lives
 
 - **Client ID** — app preferences, in SQLite under `~/.local/share/riddim`.
-- **Soloist API key** — the desktop keyring (Secret Service: GNOME Keyring,
-  KWallet, or another `org.freedesktop.se` provider). Riddim never writes
-  keys or tokens to plain files, and never sees your password.
+- **Spotify sign-in token and Soloist API key** — the desktop keyring
+  (Secret Service: GNOME Keyring, KWallet, or another
+  `org.freedesktop.secrets` provider), under the service name
+  `io.github.Letdown2491.riddim`. Riddim never writes keys or tokens to plain
+  files, and never sees your password.
 - **Library cache** — SQLite, same data directory.
 - **Soloist daemon state** — `~/.local/share/riddim/soloist`, holding the
   Spotify Connect session and audio cache. Riddim deletes this directory
   when you sign out.
 
-Signing out inside Riddim removes the API key from the keyring, stops the
-daemon, and clears its pairing. To revoke Riddim entirely, use
+Signing out inside Riddim removes the sign-in token and the API key from the
+keyring, stops the daemon, and clears its pairing. It also removes copies
+older Riddim versions stored under the previous service name
+`io.github.letdown2491.riddim` (all lowercase). To revoke Riddim entirely, use
 [Spotify's app management page](https://www.spotify.com/us/account/apps/)
 — remove your developer app and revoke its Soloist key in the dashboard.
 

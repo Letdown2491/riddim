@@ -25,11 +25,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, Div,
-    ElementId, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding, Pixels, Rems,
-    RenderOnce, SharedString, Stateful, Subscription, Window, WindowAppearance, WindowBounds,
-    WindowOptions, actions, anchored, deferred, div, ease_out_quint, img, point, prelude::*, px,
-    relative, rgb, size, uniform_list,
+    Anchor, Animation, AnimationExt as _, AnyElement, AnyView, App, Bounds, ClipboardItem, Context,
+    Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding, Pixels,
+    Rems, RenderOnce, SharedString, Stateful, StyleRefinement, Subscription, Window,
+    WindowAppearance, WindowBounds, WindowOptions, actions, anchored, deferred, div,
+    ease_out_quint, img, point, prelude::*, px, relative, rgb, size, uniform_list,
 };
 use icons::RiddimIcon;
 

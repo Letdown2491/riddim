@@ -31,8 +31,11 @@ pub struct InstanceLifecycle {
 }
 
 impl InstanceLifecycle {
-    #[cfg(test)]
-    pub(crate) fn isolated() -> Arc<Self> {
+    /// A lifecycle with no activation socket: no second launch can reach this
+    /// one, and nothing is cleaned up on drop. Used when the socket cannot be
+    /// set up (riddim still runs, just without the single-instance guard)
+    /// and by tests.
+    pub fn unguarded() -> Arc<Self> {
         let (_, activations) = async_channel::bounded(1);
         Arc::new(Self {
             socket_path: PathBuf::new(),
@@ -79,9 +82,8 @@ impl InstanceLifecycle {
     }
 
     fn start_primary(socket_path: PathBuf, listener: UnixListener) -> Result<Instance> {
-        listener
-            .set_nonblocking(true)
-            .context("could not configure lifecycle socket")?;
+        // A blocking accept: the thread sleeps in the kernel until a second
+        // launch connects. Drop wakes it with a connection of its own.
         let (activation_tx, activation_rx) = async_channel::bounded(1);
         let shutdown = Arc::new(AtomicBool::new(false));
         let listener_shutdown = shutdown.clone();
@@ -104,9 +106,7 @@ impl InstanceLifecycle {
                                 let _ = activation_tx.try_send(());
                             }
                         }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(50));
-                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
                 }
@@ -157,8 +157,13 @@ impl Drop for InstanceLifecycle {
             return;
         }
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = UnixStream::connect(&self.socket_path);
-        if let Some(listener_thread) = self.listener_thread.take() {
+        // The listener blocks in accept; this connection is what wakes it. If
+        // the socket cannot be reached (its file removed from outside), leave
+        // the thread detached rather than hang the quit on a join.
+        let woke = UnixStream::connect(&self.socket_path).is_ok();
+        if let Some(listener_thread) = self.listener_thread.take()
+            && woke
+        {
             let _ = listener_thread.join();
         }
         let _ = fs::remove_file(&self.socket_path);

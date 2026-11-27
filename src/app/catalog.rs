@@ -34,6 +34,97 @@ where
     }
 }
 
+/// The fetch lifecycle the artist, album and show pages share: the request
+/// in flight, whether anything has been shown yet, the last error, and when
+/// the shown copy was fetched, so reopening it within the stale window skips
+/// the refetch.
+#[derive(Default)]
+struct DetailFetch {
+    request: Option<gpui_kit::Task<()>>,
+    loaded: bool,
+    error: Option<SharedString>,
+    loaded_at: Option<SystemTime>,
+}
+
+impl DetailFetch {
+    /// Prepares to show an item. `same` says whether it is the one already
+    /// on screen. Returns whether a fetch should start: always for a new item,
+    /// and for the same one only when its copy has gone stale and no fetch is
+    /// already running. Reopening after a failure shows the loading state
+    /// again rather than the old error.
+    fn begin(&mut self, same: bool) -> bool {
+        let retrying_failure = same && self.error.is_some();
+        let should_fetch =
+            !same || (self.request.is_none() && !catalog_data_is_fresh(self.loaded_at));
+        self.error = None;
+        if !same {
+            self.loaded = false;
+            self.loaded_at = None;
+        } else if retrying_failure {
+            self.loaded = false;
+        }
+        should_fetch
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Awaits a detail fetch and applies it to the page: `apply` stores the data
+/// on success. A failure becomes the page's error only when nothing was shown
+/// yet, so a failed background refresh keeps the copy on screen. The caller
+/// keeps the returned task in [`DetailFetch::request`], and dropping it
+/// cancels the fetch.
+fn spawn_detail_fetch<P, T>(
+    reply: impl Future<Output = Result<T, SharedString>> + 'static,
+    fetch: fn(&mut P) -> &mut DetailFetch,
+    apply: impl FnOnce(&mut P, T) + 'static,
+    cx: &mut Context<P>,
+) -> gpui_kit::Task<()>
+where
+    P: EventEmitter<PageEvent> + 'static,
+    T: 'static,
+{
+    cx.spawn(async move |this, cx| {
+        let result = reply.await;
+        let _ = this.update(cx, |page, cx| {
+            let state = fetch(page);
+            state.request = None;
+            match result {
+                Ok(value) => {
+                    state.loaded = true;
+                    state.error = None;
+                    state.loaded_at = Some(SystemTime::now());
+                    apply(page, value);
+                    cx.emit(PageEvent::Loaded);
+                }
+                Err(error) => {
+                    if !state.loaded {
+                        state.loaded = true;
+                        state.error = Some(error.clone());
+                    }
+                    cx.emit(PageEvent::Failed(error));
+                }
+            }
+            cx.notify();
+        });
+    })
+}
+
+/// Starts `tracks` from the top, if there is anything to play.
+fn play_from_top<P>(
+    player: &Entity<player::Player>,
+    tracks: &Arc<[model::Track]>,
+    cx: &mut Context<P>,
+) {
+    if tracks.is_empty() {
+        return;
+    }
+    let tracks = tracks.to_vec();
+    player.update(cx, |player, cx| player.play_context(tracks, 0, cx));
+}
+
 /// The tab index of `kind`, keying the per-kind search state.
 fn search_slot(kind: SearchKind) -> usize {
     match kind {
@@ -68,7 +159,7 @@ impl EventEmitter<PageEvent> for SearchPage {}
 
 impl SearchPage {
     pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
-        let track_list = cx.new(|cx| TrackList::new(cx));
+        let track_list = cx.new(TrackList::new);
         let playlist_list = cx.new(PlaylistList::new);
         Self {
             backend,
@@ -206,7 +297,7 @@ impl EventEmitter<PageEvent> for PlaylistPage {}
 
 impl PlaylistPage {
     pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
-        let track_list = cx.new(|cx| TrackList::new(cx));
+        let track_list = cx.new(TrackList::new);
         Self {
             backend,
             selected: None,
@@ -488,10 +579,7 @@ pub(super) struct ArtistPage {
     tracks: Arc<[model::Track]>,
     albums: Arc<[model::Album]>,
     section: ArtistSection,
-    loaded: bool,
-    error: Option<SharedString>,
-    loaded_at: Option<SystemTime>,
-    request: Option<gpui_kit::Task<()>>,
+    fetch: DetailFetch,
     image_cache: Entity<image_cache::BoundedImageCache>,
     track_list: Entity<TrackList>,
     _list_subscription: Subscription,
@@ -501,7 +589,7 @@ impl EventEmitter<PageEvent> for ArtistPage {}
 
 impl ArtistPage {
     pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
-        let track_list = cx.new(|cx| TrackList::new(cx));
+        let track_list = cx.new(TrackList::new);
         Self {
             backend,
             reference: None,
@@ -509,10 +597,7 @@ impl ArtistPage {
             tracks: Arc::default(),
             albums: Arc::default(),
             section: ArtistSection::Popular,
-            loaded: false,
-            error: None,
-            loaded_at: None,
-            request: None,
+            fetch: DetailFetch::default(),
             image_cache: services::AppServices::image_cache(cx),
             _list_subscription: page::forward(&track_list, cx),
             track_list,
@@ -540,65 +625,40 @@ impl ArtistPage {
             .as_ref()
             .and_then(|artist| artist.source_id.as_deref())
             == Some(source_id.as_str());
-        let retrying_failure = same_artist && self.error.is_some();
-        let loading = self.request.is_some();
-        let should_refresh = !same_artist || (!loading && !catalog_data_is_fresh(self.loaded_at));
+        let should_fetch = self.fetch.begin(same_artist);
         self.reference = Some(artist);
-        self.error = None;
         if !same_artist {
             self.artist = None;
             self.tracks = Arc::default();
             self.albums = Arc::default();
-            self.loaded = false;
-            self.loaded_at = None;
             self.section = ArtistSection::Popular;
-        } else if retrying_failure {
-            self.loaded = false;
         }
-        if should_refresh {
+        if should_fetch {
             let reply = request(&self.backend, |respond| BackendCommand::LoadArtist {
                 source_id,
                 respond,
             });
-            self.request = Some(cx.spawn(async move |this, cx| {
-                let result = reply.await;
-                let _ = this.update(cx, |page, cx| {
-                    page.request = None;
-                    match result {
-                        Ok((artist, tracks, albums)) => {
-                            page.artist = Some(artist);
-                            page.tracks = tracks.into();
-                            page.albums = albums.into();
-                            page.loaded = true;
-                            page.error = None;
-                            page.loaded_at = Some(SystemTime::now());
-                            cx.emit(PageEvent::Loaded);
-                        }
-                        Err(error) => {
-                            if !page.loaded {
-                                page.loaded = true;
-                                page.error = Some(error.clone());
-                            }
-                            cx.emit(PageEvent::Failed(error));
-                        }
-                    }
-                    cx.notify();
-                });
-            }));
+            self.fetch.request = Some(spawn_detail_fetch(
+                reply,
+                |page: &mut Self| &mut page.fetch,
+                |page, (artist, tracks, albums)| {
+                    page.artist = Some(artist);
+                    page.tracks = tracks.into();
+                    page.albums = albums.into();
+                },
+                cx,
+            ));
         }
         cx.notify();
         !same_artist
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.request = None;
+        self.fetch.clear();
         self.reference = None;
         self.artist = None;
         self.tracks = Arc::default();
         self.albums = Arc::default();
-        self.loaded = false;
-        self.error = None;
-        self.loaded_at = None;
         cx.notify();
     }
 
@@ -707,10 +767,7 @@ pub(super) struct AlbumPage {
     reference: Option<model::AlbumRef>,
     album: Option<model::Album>,
     tracks: Arc<[model::Track]>,
-    loaded: bool,
-    error: Option<SharedString>,
-    loaded_at: Option<SystemTime>,
-    request: Option<gpui_kit::Task<()>>,
+    fetch: DetailFetch,
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
     track_list: Entity<TrackList>,
@@ -721,16 +778,13 @@ impl EventEmitter<PageEvent> for AlbumPage {}
 
 impl AlbumPage {
     pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
-        let track_list = cx.new(|cx| TrackList::new(cx));
+        let track_list = cx.new(TrackList::new);
         Self {
             backend,
             reference: None,
             album: None,
             tracks: Arc::default(),
-            loaded: false,
-            error: None,
-            loaded_at: None,
-            request: None,
+            fetch: DetailFetch::default(),
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
             _list_subscription: page::forward(&track_list, cx),
@@ -745,12 +799,7 @@ impl AlbumPage {
 
     /// Starts the page's contents from the top, if there is anything to play.
     pub(super) fn play(&mut self, tracks: &Arc<[model::Track]>, cx: &mut Context<Self>) {
-        if tracks.is_empty() {
-            return;
-        }
-        let tracks = tracks.to_vec();
-        self.player
-            .update(cx, |player, cx| player.play_context(tracks, 0, cx));
+        play_from_top(&self.player, tracks, cx);
     }
 
     /// Shows `album`, refetching unless the cached copy is still fresh.
@@ -764,64 +813,39 @@ impl AlbumPage {
             .as_ref()
             .and_then(|album| album.source_id.as_deref())
             == Some(source_id.as_str());
-        let retrying_failure = same_album && self.error.is_some();
-        let loading = self.request.is_some();
-        let should_refresh = !same_album || (!loading && !catalog_data_is_fresh(self.loaded_at));
+        let should_fetch = self.fetch.begin(same_album);
         self.reference = Some(album);
-        self.error = None;
         self.track_list.update(cx, |list, cx| {
             list.set_current_album_id(Some(source_id.clone()), cx)
         });
         if !same_album {
             self.album = None;
             self.tracks = Arc::default();
-            self.loaded = false;
-            self.loaded_at = None;
-        } else if retrying_failure {
-            self.loaded = false;
         }
-        if should_refresh {
+        if should_fetch {
             let reply = request(&self.backend, |respond| BackendCommand::LoadAlbum {
                 source_id,
                 respond,
             });
-            self.request = Some(cx.spawn(async move |this, cx| {
-                let result = reply.await;
-                let _ = this.update(cx, |page, cx| {
-                    page.request = None;
-                    match result {
-                        Ok((album, tracks)) => {
-                            page.album = Some(album);
-                            page.tracks = tracks.into();
-                            page.loaded = true;
-                            page.error = None;
-                            page.loaded_at = Some(SystemTime::now());
-                            cx.emit(PageEvent::Loaded);
-                        }
-                        Err(error) => {
-                            if !page.loaded {
-                                page.loaded = true;
-                                page.error = Some(error.clone());
-                            }
-                            cx.emit(PageEvent::Failed(error));
-                        }
-                    }
-                    cx.notify();
-                });
-            }));
+            self.fetch.request = Some(spawn_detail_fetch(
+                reply,
+                |page: &mut Self| &mut page.fetch,
+                |page, (album, tracks)| {
+                    page.album = Some(album);
+                    page.tracks = tracks.into();
+                },
+                cx,
+            ));
         }
         cx.notify();
         !same_album
     }
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.request = None;
+        self.fetch.clear();
         self.reference = None;
         self.album = None;
         self.tracks = Arc::default();
-        self.loaded = false;
-        self.error = None;
-        self.loaded_at = None;
         self.track_list
             .update(cx, |list, cx| list.set_current_album_id(None, cx));
         cx.notify();
@@ -1079,7 +1103,7 @@ impl Render for ArtistPage {
             .as_ref()
             .and_then(|artist| artist.source_id.clone())
             .unwrap_or_default();
-        let detail = if self.loaded && self.error.is_none() {
+        let detail = if self.fetch.loaded && self.fetch.error.is_none() {
             format!("Spotify artist · {} releases", self.albums.len())
         } else {
             "Spotify artist".to_owned()
@@ -1087,10 +1111,10 @@ impl Render for ArtistPage {
         let section = self.section;
         let tracks = self.tracks.clone();
         let albums = self.albums.clone();
-        let content = if let Some(error) = self.error.as_ref() {
+        let content = if let Some(error) = self.fetch.error.as_ref() {
             components::empty_state(palette, format!("Unable to load artist: {error}"))
                 .into_any_element()
-        } else if !self.loaded {
+        } else if !self.fetch.loaded {
             components::empty_state(palette, "Loading artist…").into_any_element()
         } else if section == ArtistSection::Popular && !tracks.is_empty() {
             let list_id = (ElementId::from("artist-popular"), source_id);
@@ -1196,8 +1220,8 @@ impl Render for AlbumPage {
             },
         );
         let tracks = self.tracks.clone();
-        let loaded = self.loaded;
-        let list = if let Some(error) = self.error.as_ref() {
+        let loaded = self.fetch.loaded;
+        let list = if let Some(error) = self.fetch.error.as_ref() {
             components::empty_state(palette, format!("Unable to load album: {error}"))
                 .into_any_element()
         } else if !tracks.is_empty() {
@@ -1255,10 +1279,7 @@ pub(super) struct ShowPage {
     reference: Option<model::Show>,
     show: Option<model::Show>,
     tracks: Arc<[model::Track]>,
-    loaded: bool,
-    error: Option<SharedString>,
-    loaded_at: Option<SystemTime>,
-    request: Option<gpui_kit::Task<()>>,
+    fetch: DetailFetch,
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
     track_list: Entity<TrackList>,
@@ -1269,16 +1290,13 @@ impl EventEmitter<PageEvent> for ShowPage {}
 
 impl ShowPage {
     pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
-        let track_list = cx.new(|cx| TrackList::new(cx));
+        let track_list = cx.new(TrackList::new);
         Self {
             backend,
             reference: None,
             show: None,
             tracks: Arc::default(),
-            loaded: false,
-            error: None,
-            loaded_at: None,
-            request: None,
+            fetch: DetailFetch::default(),
             player: services::AppServices::player(cx),
             image_cache: services::AppServices::image_cache(cx),
             _list_subscription: page::forward(&track_list, cx),
@@ -1293,12 +1311,7 @@ impl ShowPage {
 
     /// Starts the page's contents from the top, if there is anything to play.
     pub(super) fn play(&mut self, tracks: &Arc<[model::Track]>, cx: &mut Context<Self>) {
-        if tracks.is_empty() {
-            return;
-        }
-        let tracks = tracks.to_vec();
-        self.player
-            .update(cx, |player, cx| player.play_context(tracks, 0, cx));
+        play_from_top(&self.player, tracks, cx);
     }
 
     /// Shows `show`, refetching unless the cached copy is still fresh.
@@ -1307,48 +1320,26 @@ impl ShowPage {
         let source_id = show.source_id.clone();
         let same_show =
             self.reference.as_ref().map(|show| show.source_id.as_str()) == Some(source_id.as_str());
-        let retrying_failure = same_show && self.error.is_some();
-        let loading = self.request.is_some();
-        let should_refresh = !same_show || (!loading && !catalog_data_is_fresh(self.loaded_at));
-        self.error = None;
+        let should_fetch = self.fetch.begin(same_show);
         if !same_show {
             self.reference = Some(show);
             self.show = None;
             self.tracks = Arc::default();
-            self.loaded = false;
-            self.loaded_at = None;
-        } else if retrying_failure {
-            self.loaded = false;
         }
-        if should_refresh {
+        if should_fetch {
             let reply = request(&self.backend, |respond| BackendCommand::LoadShow {
                 source_id,
                 respond,
             });
-            self.request = Some(cx.spawn(async move |this, cx| {
-                let result = reply.await;
-                let _ = this.update(cx, |page, cx| {
-                    page.request = None;
-                    match result {
-                        Ok((show, tracks)) => {
-                            page.show = Some(show);
-                            page.tracks = tracks.into();
-                            page.loaded = true;
-                            page.error = None;
-                            page.loaded_at = Some(SystemTime::now());
-                            cx.emit(PageEvent::Loaded);
-                        }
-                        Err(error) => {
-                            if !page.loaded {
-                                page.loaded = true;
-                                page.error = Some(error.clone());
-                            }
-                            cx.emit(PageEvent::Failed(error));
-                        }
-                    }
-                    cx.notify();
-                });
-            }));
+            self.fetch.request = Some(spawn_detail_fetch(
+                reply,
+                |page: &mut Self| &mut page.fetch,
+                |page, (show, tracks)| {
+                    page.show = Some(show);
+                    page.tracks = tracks.into();
+                },
+                cx,
+            ));
         }
         cx.notify();
         !same_show
@@ -1382,8 +1373,8 @@ impl Render for ShowPage {
             },
         );
         let tracks = self.tracks.clone();
-        let loaded = self.loaded;
-        let list = if let Some(error) = self.error.as_ref() {
+        let loaded = self.fetch.loaded;
+        let list = if let Some(error) = self.fetch.error.as_ref() {
             components::empty_state(palette, format!("Unable to load show: {error}"))
                 .into_any_element()
         } else if !tracks.is_empty() {

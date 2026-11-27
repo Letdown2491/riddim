@@ -23,9 +23,11 @@ fn compact_progress_slider_width(viewport_width: Pixels, rem_size: Pixels) -> Re
 
 /// The transport strip pinned to the bottom of the window.
 ///
-/// It redraws because it reads the `Player` entity, which gpui tracks per
-/// window. Adding `.cached(..)` here would break that: `Player` is a model and
-/// has no dispatch node, so it cannot mark this view dirty on its own.
+/// It is deliberately left uncached. It redraws on every position tick
+/// because it reads `Player::progress`. Every other big view is cached and
+/// skips those frames. A model notify marks only the window dirty, not the
+/// cached views that read the model, so caching this bar would also mean
+/// observing the progress entity.
 pub(super) struct PlayerBar {
     player: Entity<player::Player>,
     image_cache: Entity<image_cache::BoundedImageCache>,
@@ -300,6 +302,10 @@ impl PlayerBar {
         } else {
             PROGRESS_SLIDER_WIDTH
         };
+        // Reading the progress entity is what redraws the bar on position
+        // ticks. The player itself notifies only on real state changes.
+        let progress = self.player.read(cx).progress().clone();
+        progress.read(cx);
         let player = self.player.read(cx);
         let now_playing = player.now_playing().cloned();
         let playing = player.playing();
@@ -817,9 +823,7 @@ impl QueueDrawer {
                 // otherwise. Liking is a library write on the track itself,
                 // so unlike move and remove it ignores context mode's daemon
                 // ownership.
-                let liked = services::AppServices::library(cx)
-                    .read(cx)
-                    .is_track_liked(&track);
+                let liked = self.library.read(cx).is_track_liked(&track);
                 let like_track = track.clone();
                 row.child(
                     div().size(QUEUE_ACTIONS_SIZE).flex_none().child(
@@ -847,7 +851,7 @@ impl QueueDrawer {
                                 // track underneath would be a surprise.
                                 cx.stop_propagation();
                                 this.menu_open = None;
-                                services::AppServices::library(cx).update(cx, |library, cx| {
+                                this.library.update(cx, |library, cx| {
                                     library.set_track_liked(like_track.clone(), !liked, cx)
                                 });
                                 cx.notify();
@@ -972,9 +976,7 @@ impl QueueDrawer {
         let like_id = ("queue-menu-like", index);
         let like_track = track.clone();
         let liked = track.provider == model::Provider::Spotify
-            && services::AppServices::library(cx)
-                .read(cx)
-                .is_track_liked(track);
+            && self.library.read(cx).is_track_liked(track);
         let separator = || {
             div()
                 .mx_1()
@@ -1052,7 +1054,7 @@ impl QueueDrawer {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.menu_open = None;
-                        services::AppServices::library(cx).update(cx, |library, cx| {
+                        this.library.update(cx, |library, cx| {
                             library.set_track_liked(like_track.clone(), !liked, cx)
                         });
                         cx.notify();

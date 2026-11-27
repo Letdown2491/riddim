@@ -15,7 +15,7 @@ futures = "0.3"
 # Fresh per-attempt OAuth `state` nonces; rspotify already pulls this in for
 # its own PKCE verifier, so this adds no new crate to the build.
 getrandom = "0.3"
-gpui-kit = "0.7.0"
+gpui-kit = "0.11.0"
 # keyring's default `v1` mode covers macOS Keychain, the Windows credential
 # store, and the Linux Secret Service (zbus) in one dependency.
 keyring = "4.1"
@@ -25,10 +25,10 @@ souvlaki = { version = "0.8.3", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 souvlaki = { version = "0.8.3", default-features = false, features = ["use_zbus"] }
 raw-window-handle = "0.6"
-oauth2 = { version = "5.0", default-features = false, features = ["reqwest", "native-tls"] }
-oauth2-reqwest = { package = "reqwest", version = "0.12", default-features = false, features = ["native-tls"] }
 open = "5.3"
-rspotify = { version = "0.16.0", default-features = false, features = ["client-reqwest", "reqwest-native-tls"] }
+# rustls, the same TLS stack as gpui-kit's HTTP client: one TLS library in
+# the build and no OpenSSL to bundle for the host.
+rspotify = { version = "0.16.0", default-features = false, features = ["client-reqwest", "reqwest-rustls-tls"] }
 # gpui-kit's HTTP client is built on this reqwest fork; sharing it keeps one build.
 reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = ["rustls-tls", "stream"] }
 # debug-embed embeds assets even in debug builds: rust-embed otherwise loads
@@ -41,7 +41,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Managed Soloist daemon installs: the release archive is a gzipped tar.
 tar = "0.4"
-tokio = { version = "1.53", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.53", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 # WebSocket client for the Soloist playback daemon; plain ws:// on loopback,
 # so no TLS feature is needed.
 tokio-tungstenite = "0.28"
@@ -49,7 +49,10 @@ url = "2.5"
 log = "0.4.33"
 
 [dev-dependencies]
-gpui-kit = { version = "0.7.0", features = ["test-support"] }
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
+# rspotify's own reqwest, named here only so tests can build the
+# `reqwest::Response` its HTTP errors carry. No TLS features of its own.
+rspotify-reqwest = { package = "reqwest", version = "0.12", default-features = false }
 
 [profile.dev]
 opt-level = 0

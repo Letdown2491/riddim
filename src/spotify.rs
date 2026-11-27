@@ -4,7 +4,6 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use futures::TryStreamExt;
 use gpui_kit::SharedString;
-use keyring::Entry;
 use rspotify::{
     AuthCodePkceSpotify, Config, Credentials, OAuth, Token,
     model::{
@@ -22,23 +21,16 @@ use tokio::{
 };
 
 use crate::{
-    credential_worker,
+    credential_worker, credentials,
     model::{
         Album, AlbumRef, Artist, ArtistRef, MediaKind, Playlist, Provider, Show, Track, UserProfile,
     },
     oauth_callback::receive_callback,
-    oauth_page::success_page,
+    oauth_page::{AuthorizationFailure, failure_page, success_page},
 };
 
 const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
-const KEYCHAIN_SERVICE: &str = "io.github.Letdown2491.riddim";
-/// The service name before the app ID gained its capital; tokens stored
-/// under it are adopted on first load so the rename does not sign the user
-/// out.
-const KEYCHAIN_SERVICE_LEGACY: &str = "io.github.letdown2491.riddim";
-const KEYCHAIN_ACCOUNT: &str = "oauth-token";
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const LOGGED_OUT_CREDENTIAL: &str = "riddim-logged-out";
 /// Spotify's page-size ceiling, used for the head probes.
 const HEAD_PAGE_SIZE: u32 = 50;
 /// How many single-track lookups overlap: enough to fit a 30-track radio
@@ -481,14 +473,33 @@ impl Spotify {
             .query_pairs()
             .find(|(key, _)| key == "state")
             .map(|(_, value)| value.into_owned());
+        // Every exit answers the browser, so it shows an explanation instead
+        // of a dropped connection.
         if returned_state.as_deref() != Some(state.as_str()) {
+            let _ = callback
+                .respond_html(&failure_page(AuthorizationFailure::StaleLink))
+                .await;
             bail!("Spotify returned a mismatched authorization state; start the sign-in again");
         }
-        let code = self
-            .client
-            .parse_response_code(callback.url().as_str())
-            .context("Spotify did not return an authorization code")?;
-        timeout(TOKEN_REQUEST_TIMEOUT, self.client.request_token(&code))
+        let Some(code) = self.client.parse_response_code(callback.url().as_str()) else {
+            let _ = callback
+                .respond_html(&failure_page(AuthorizationFailure::Declined))
+                .await;
+            bail!("Spotify did not return an authorization code");
+        };
+        if let Err(error) = self.exchange_and_store(&code).await {
+            let _ = callback
+                .respond_html(&failure_page(AuthorizationFailure::ExchangeFailed))
+                .await;
+            return Err(error);
+        }
+        callback.respond_html(&success_page()).await?;
+        Ok(())
+    }
+
+    /// Trades the authorization code for a token and stores it.
+    async fn exchange_and_store(&self, code: &str) -> Result<()> {
+        timeout(TOKEN_REQUEST_TIMEOUT, self.client.request_token(code))
             .await
             .context("Spotify token request timed out")??;
         let token = self
@@ -499,11 +510,7 @@ impl Spotify {
             .map_err(|_| anyhow!("could not lock Spotify token state"))?
             .clone()
             .context("Spotify did not return an access token")?;
-        credential_worker::run(move || TokenVault::save(&token)).await?;
-
-        let body = success_page();
-        callback.respond_html(&body).await?;
-        Ok(())
+        credential_worker::run(move || TokenVault::save(&token)).await
     }
 
     pub async fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
@@ -715,12 +722,11 @@ impl Spotify {
     pub async fn set_track_liked(&self, uri: &str, liked: bool) -> Result<()> {
         let track_id = TrackId::from_uri(uri)?;
         self.gated(async move {
+            let item = [LibraryId::Track(track_id)];
             let result = if liked {
-                self.client.current_user_saved_tracks_add([track_id]).await
+                self.client.library_add(item).await
             } else {
-                self.client
-                    .current_user_saved_tracks_delete([track_id])
-                    .await
+                self.client.library_remove(item).await
             };
             match result {
                 Ok(()) => Ok(()),
@@ -1393,37 +1399,11 @@ fn convert_simplified_episode(episode: SimplifiedEpisode, show: &Show) -> Result
 struct TokenVault;
 
 impl TokenVault {
-    fn entry() -> Result<Entry> {
-        Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(Into::into)
-    }
-
-    fn legacy_entry() -> Result<Entry> {
-        Entry::new(KEYCHAIN_SERVICE_LEGACY, KEYCHAIN_ACCOUNT).map_err(Into::into)
-    }
-
     fn load() -> Result<Option<Token>> {
-        match Self::entry()?.get_password() {
-            Ok(json) if json == LOGGED_OUT_CREDENTIAL => Ok(None),
-            Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
-            Err(keyring::Error::NoEntry) => Self::load_legacy(),
-            Err(error) => Err(anyhow!(error)),
-        }
-    }
-
-    /// The app ID has changed twice (dev.twoducks.riddim, then the lowercase
-    /// io.github.letdown2491.riddim); a token stored under a previous service
-    /// name is invisible to lookups under the current one. Adopt it rather
-    /// than reporting the user signed out.
-    fn load_legacy() -> Result<Option<Token>> {
-        let json = match Self::legacy_entry()?.get_password() {
-            Ok(json) if json == LOGGED_OUT_CREDENTIAL => return Ok(None),
-            Ok(json) => json,
-            Err(keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => return Err(anyhow!(error)),
-        };
-        Self::entry()?.set_password(&json)?;
-        log::info!("spotify: adopted the token stored under the previous service name");
-        Ok(Some(serde_json::from_str(&json)?))
+        credentials::OAUTH_TOKEN
+            .load()?
+            .map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
     }
 
     fn save(token: &Token) -> Result<()> {
@@ -1431,18 +1411,11 @@ impl TokenVault {
         if token.refresh_token.is_none() {
             token.refresh_token = Self::load()?.and_then(|token| token.refresh_token);
         }
-        Self::entry()?
-            .set_password(&serde_json::to_string(&token)?)
-            .map_err(Into::into)
+        credentials::OAUTH_TOKEN.save(&serde_json::to_string(&token)?)
     }
 
     fn delete() -> Result<()> {
-        match Self::entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(delete_error) => Self::entry()?
-                .set_password(LOGGED_OUT_CREDENTIAL)
-                .with_context(|| format!("could not invalidate credential after {delete_error}")),
-        }
+        credentials::OAUTH_TOKEN.delete()
     }
 }
 
@@ -1469,11 +1442,13 @@ mod tests {
 
         // A token from an older consent screen: only what riddim asked for
         // before likes and playlist edits arrived.
-        let mut token = rspotify::Token::default();
-        token.scopes = ["user-library-read", "streaming"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let token = rspotify::Token {
+            scopes: ["user-library-read", "streaming"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            ..Default::default()
+        };
         *spotify.client.token.lock().await.unwrap() = Some(token);
 
         let missing = spotify.missing_scopes().await.unwrap();
@@ -1493,7 +1468,7 @@ mod tests {
         if let Some(seconds) = retry_after {
             builder = builder.header("retry-after", seconds);
         }
-        let response = oauth2_reqwest::Response::from(builder.body("").unwrap());
+        let response = rspotify_reqwest::Response::from(builder.body("").unwrap());
         anyhow::Error::from(rspotify::ClientError::Http(Box::new(
             rspotify::http::HttpError::StatusCode(response),
         )))

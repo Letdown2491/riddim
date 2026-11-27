@@ -4,8 +4,9 @@
 # Check:  podman run --rm -v "$PWD:/work:Z" -w /work localhost/riddim-dev cargo check
 # (:Z relabels the mount for SELinux on atomic hosts.)
 #
-# The vulkan/wayland/xkb/fontconfig packages exist for GPUI; alsa-lib for
-# cpal playback; openssl-devel for librespot and rspotify (native-tls).
+# The vulkan/wayland/xkb/fontconfig packages exist for GPUI. Playback runs
+# in the Soloist daemon and all TLS is rustls, so no audio or OpenSSL
+# headers are needed.
 
 FROM localhost/kuma-dev-gcc
 
@@ -20,6 +21,4 @@ RUN dnf -y install \
         wayland-devel \
         libxcb-devel \
         vulkan-devel \
-        alsa-lib-devel \
-        openssl-devel \
     && dnf clean all

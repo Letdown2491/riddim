@@ -1892,3 +1892,36 @@ fn edit_details_prefills_the_name_and_saves_it_back() {
     fixture.update(|window, _| assert!(window.try_find("picker-name-field").is_none()));
     fixture.no_commands();
 }
+
+#[test]
+fn position_ticks_wake_the_progress_entity_not_every_player_observer() {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut fixture = Fixture::new(false);
+    let player_notified = Rc::new(Cell::new(0));
+    let progress_notified = Rc::new(Cell::new(0));
+    let _subscriptions = fixture.update(|_, cx| {
+        let player = services::AppServices::player(cx);
+        let progress = player.read(cx).progress().clone();
+        let player_count = player_notified.clone();
+        let progress_count = progress_notified.clone();
+        [
+            cx.observe(&player, move |_, _| {
+                player_count.set(player_count.get() + 1)
+            }),
+            cx.observe(&progress, move |_, _| {
+                progress_count.set(progress_count.get() + 1)
+            }),
+        ]
+    });
+
+    fixture.player_event(BackendEvent::PositionChanged {
+        spotify_uri: "spotify:track:track-0".into(),
+        position_ms: 90_000,
+    });
+
+    // The bar follows the tick. The cached pages and the drawer, which
+    // observe the player, do not redraw for it.
+    assert_eq!(progress_notified.get(), 1);
+    assert_eq!(player_notified.get(), 0);
+}

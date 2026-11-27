@@ -10,10 +10,12 @@ default-branch: stable
 command: riddim
 
 finish-args:
-  # windowing: wayland primary, X11 fallback; dri for Vulkan (GPUI renders
-  # through a Vulkan driver)
+  # windowing: wayland primary; X11 only when no wayland compositor is
+  # running (fallback-x11 grants nothing under wayland, so the app cannot
+  # snoop X11 input there); dri for Vulkan (GPUI renders through a Vulkan
+  # driver)
   - --socket=wayland
-  - --socket=x11
+  - --socket=fallback-x11
   - --device=dri
   # spotify web api, the oauth callback server on 127.0.0.1:8888, and the
   # soloist daemon riddim downloads and keeps updated
@@ -27,8 +29,8 @@ finish-args:
   - --talk-name=org.freedesktop.secrets
   # mpris: media keys and now playing ride the session bus under this name
   - --own-name=org.mpris.MediaPlayer2.riddim
-  # portal access for desktop settings (cursor theme, dark mode)
-  - --talk-name=org.freedesktop.portal.Desktop
+  # (no portal grant: org.freedesktop.portal.* is reachable from every
+  # sandbox, which covers desktop settings such as dark mode and cursor theme)
 
 modules:
   - name: riddim

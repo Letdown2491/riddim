@@ -173,7 +173,14 @@ pub(super) fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
 pub(super) fn press_key(cx: &mut HeadlessAppContext, window: AnyWindowHandle, key: &str) {
     let key = if key == " " { "space" } else { key };
     cx.update_window(window, |_, window, cx| {
-        let keystroke = Keystroke::parse(key).expect("fixture key");
+        // `parse` takes only static strings; fixture keys are often built
+        // with `primary_modifier()`, so go through the dynamic parser.
+        let os = if cfg!(target_os = "macos") {
+            gpui_kit::OperatingSystem::Mac
+        } else {
+            gpui_kit::OperatingSystem::Linux
+        };
+        let keystroke = Keystroke::parse_with_os(key, os).expect("fixture key");
         window.dispatch_keystroke(keystroke.clone(), cx);
         window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
     })

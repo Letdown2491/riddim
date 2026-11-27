@@ -10,10 +10,16 @@ pub(super) fn run() {
         .format_timestamp_millis()
         .try_init();
     log::info!("startup: process started");
-    let lifecycle = match InstanceLifecycle::acquire().expect("could not initialize app lifecycle")
-    {
-        Instance::Primary(lifecycle) => lifecycle,
-        Instance::Secondary => return,
+    let lifecycle = match InstanceLifecycle::acquire() {
+        Ok(Instance::Primary(lifecycle)) => lifecycle,
+        Ok(Instance::Secondary) => return,
+        // Without the activation socket a second launch opens a second
+        // window instead of raising this one. That is worse, but far better
+        // than not starting at all.
+        Err(error) => {
+            log::error!("startup: no single-instance guard: {error:#}");
+            InstanceLifecycle::unguarded()
+        }
     };
     let preferences_store = Store::open_default().ok();
     let preferences = preferences_store

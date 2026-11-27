@@ -44,8 +44,7 @@ impl AppServices {
     #[cfg(test)]
     pub(super) fn init_isolated(cx: &mut App, backend: Backend, preferences: AppPreferences) {
         let handle = backend.handle();
-        let player =
-            cx.new(|cx| player::Player::new(handle.clone(), cx.background_executor().now()));
+        let player = cx.new(|cx| player::Player::new(handle.clone(), cx));
         player.update(cx, |player, cx| {
             player.restore_volume(preferences.volume, cx)
         });
@@ -70,7 +69,7 @@ impl AppServices {
             has_been_ready: false,
             event_pump: None,
             library_refresh: None,
-            lifecycle: InstanceLifecycle::isolated(),
+            lifecycle: InstanceLifecycle::unguarded(),
             store: Some(Store::in_memory().expect("in-memory settings")),
             preferences,
         });
@@ -84,8 +83,7 @@ impl AppServices {
     ) -> BackendHandle {
         let (backend, events) = Backend::start();
         let handle = backend.handle();
-        let player =
-            cx.new(|cx| player::Player::new(handle.clone(), cx.background_executor().now()));
+        let player = cx.new(|cx| player::Player::new(handle.clone(), cx));
         player.update(cx, |player, cx| {
             player.restore_volume(preferences.volume, cx)
         });
@@ -97,13 +95,14 @@ impl AppServices {
             include_bytes!("../../assets/riddim-mark.png").to_vec(),
         ));
         let player_for_media = player.clone();
-        // Keep the system's now-playing panel in step with the player.
-        cx.observe(&player, |player, cx| {
-            let mut services = cx.remove_global::<Self>();
-            if let Some(controls) = services.media_controls.as_mut() {
-                controls.sync(player.read(cx));
-            }
-            cx.set_global(services);
+        // Keep the system's now-playing panel in step with the player, and
+        // with its position reports, which re-anchor the published progress.
+        cx.observe(&player, |player, cx| Self::sync_media_controls(&player, cx))
+            .detach();
+        let progress = player.read(cx).progress().clone();
+        let progress_player = player.clone();
+        cx.observe(&progress, move |_, cx| {
+            Self::sync_media_controls(&progress_player, cx)
         })
         .detach();
         cx.on_app_quit(|cx| {
@@ -290,6 +289,14 @@ impl AppServices {
             services.has_been_ready = true;
         }
         true
+    }
+
+    fn sync_media_controls(player: &Entity<player::Player>, cx: &mut App) {
+        let mut services = cx.remove_global::<Self>();
+        if let Some(controls) = services.media_controls.as_mut() {
+            controls.sync(player.read(cx));
+        }
+        cx.set_global(services);
     }
 
     /// Drops window slots whose window gpui no longer lists as open.

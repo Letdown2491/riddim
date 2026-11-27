@@ -1,6 +1,43 @@
 use base64::Engine as _;
 
 pub(crate) fn success_page() -> String {
+    page(
+        "Riddim is ready",
+        "Authorization is complete. Close this page and return to Riddim.",
+    )
+}
+
+/// Shown when the browser came back without a usable authorization: the user
+/// declined, or the sign-in link was stale. Only these fixed strings reach
+/// the page; nothing from the request is echoed into the HTML.
+pub(crate) fn failure_page(reason: AuthorizationFailure) -> String {
+    page(
+        "Sign-in did not finish",
+        match reason {
+            AuthorizationFailure::Declined => {
+                "Spotify access was not granted. Return to Riddim to try again."
+            }
+            AuthorizationFailure::StaleLink => {
+                "This sign-in link has expired. Start the sign-in again from Riddim."
+            }
+            AuthorizationFailure::ExchangeFailed => {
+                "Spotify could not finish the sign-in. Return to Riddim to try again."
+            }
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AuthorizationFailure {
+    /// Spotify sent no code: the user declined, or the request was rejected.
+    Declined,
+    /// The `state` did not match this attempt's nonce.
+    StaleLink,
+    /// The code arrived but trading it for a token, or storing it, failed.
+    ExchangeFailed,
+}
+
+fn page(heading: &str, message: &str) -> String {
     let brand_mark = base64::engine::general_purpose::STANDARD
         .encode(include_bytes!("../assets/riddim-mark.png"));
 
@@ -10,7 +47,7 @@ pub(crate) fn success_page() -> String {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Riddim is ready</title>
+  <title>{heading}</title>
   <style>
     :root {{ color-scheme: light dark; font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
     * {{ box-sizing: border-box; }}
@@ -30,8 +67,8 @@ pub(crate) fn success_page() -> String {
 <body>
   <main>
     <div class="brand"><img src="data:image/png;base64,{brand_mark}" alt="">Riddim</div>
-    <h1>Riddim is ready</h1>
-    <p>Authorization is complete. Close this page and return to Riddim.</p>
+    <h1>{heading}</h1>
+    <p>{message}</p>
   </main>
 </body>
 </html>"##
@@ -40,12 +77,18 @@ pub(crate) fn success_page() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::success_page;
+    use super::{AuthorizationFailure, failure_page, success_page};
 
     #[test]
     fn callback_page_reports_completion() {
         let page = success_page();
         assert!(page.contains("Riddim is ready"));
         assert!(page.contains("Close this page"));
+    }
+
+    #[test]
+    fn failed_callbacks_say_what_to_do_next() {
+        assert!(failure_page(AuthorizationFailure::Declined).contains("try again"));
+        assert!(failure_page(AuthorizationFailure::StaleLink).contains("Start the sign-in again"));
     }
 }

@@ -40,9 +40,17 @@ enum QueueLanding {
     End,
 }
 
+/// Notified on every position report, which arrives twice a second during
+/// playback. `Player` itself notifies only when rendered state changes
+/// (track, play state, queue). Views that show the moving position (the
+/// player bar) read this entity so they redraw on ticks. Everything else
+/// stays cached.
+pub(super) struct PlaybackProgress;
+
 /// Playback state that belongs to the process rather than to a window.
 pub(super) struct Player {
     backend: BackendHandle,
+    progress: Entity<PlaybackProgress>,
     now_playing: Option<model::Track>,
     context: Arc<[model::Track]>,
     queue: Arc<[model::Track]>,
@@ -80,9 +88,11 @@ pub(super) struct Player {
 }
 
 impl Player {
-    pub(super) fn new(backend: BackendHandle, now: Instant) -> Self {
+    pub(super) fn new(backend: BackendHandle, cx: &mut Context<Self>) -> Self {
+        let now = cx.background_executor().now();
         Self {
             backend,
+            progress: cx.new(|_| PlaybackProgress),
             now_playing: None,
             context: Arc::default(),
             queue: Arc::default(),
@@ -103,6 +113,11 @@ impl Player {
             landing: None,
             landing_generation: 0,
         }
+    }
+
+    /// The entity position ticks notify. See [`PlaybackProgress`].
+    pub(super) fn progress(&self) -> &Entity<PlaybackProgress> {
+        &self.progress
     }
 
     pub(super) fn now_playing(&self) -> Option<&model::Track> {
@@ -642,7 +657,9 @@ impl Player {
                     self.clock
                         .report(position_ms, cx.background_executor().now());
                     self.save_position_if_moved(spotify_uri, position_ms);
-                    cx.notify();
+                    // A tick moves only the position: wake its readers, not
+                    // every view that observes the player.
+                    self.progress.update(cx, |_, cx| cx.notify());
                 }
             }
             BackendEvent::PlaybackSnapshotLoaded {

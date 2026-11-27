@@ -1,6 +1,12 @@
 use super::*;
 use gpui_kit::TestSupportExt as _;
 
+/// One playlist row in the picker: the row's 2.5rem plus its 0.125rem gap.
+const PICKER_ROW_SLOT: Rems = Rems(2.625);
+/// The playlist list's scroll height: the old 20rem list minus the create
+/// row that now sits above it.
+const PICKER_LIST_MAX_HEIGHT: Rems = Rems(20. - 2.625);
+
 /// What the picker tells the workspace after it closes: the completion
 /// notice for the banner, failures for the standing error line, and a bare
 /// dismissal so keyboard focus can leave with it.
@@ -466,7 +472,7 @@ impl PlaylistPicker {
     ) -> Div {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         let library_empty = self.library.read(cx).playlists().is_empty();
-        let playlists: Vec<_> = self
+        let playlists: Arc<[model::Playlist]> = self
             .library
             .read(cx)
             .playlists()
@@ -474,13 +480,30 @@ impl PlaylistPicker {
             .filter(|playlist| playlist.name.to_lowercase().contains(&query))
             .cloned()
             .collect();
-        let mut rows = Vec::new();
-        for (index, playlist) in playlists.into_iter().enumerate() {
-            rows.push(self.list_row(index, playlist, palette, cx));
-        }
+        let row_count = playlists.len();
+        // Virtualized: only the visible rows are built, however many
+        // playlists the account has. The list is as tall as its rows, up to
+        // the dialog's scroll height.
+        let list_height =
+            Rems((PICKER_ROW_SLOT.0 * row_count as f32).min(PICKER_LIST_MAX_HEIGHT.0));
+        let rows = uniform_list(
+            "picker-playlists",
+            row_count,
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                range
+                    .map(|index| {
+                        div()
+                            .pb_0p5()
+                            .child(this.list_row(index, playlists[index].clone(), palette, cx))
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .h(list_height);
         let empty_line = if library_empty && query.is_empty() {
             Some("No playlists yet — name one to get started")
-        } else if rows.is_empty() {
+        } else if row_count == 0 {
             Some("No playlists match the search")
         } else {
             None
@@ -509,8 +532,6 @@ impl PlaylistPicker {
                 div()
                     .id("picker-list")
                     .test_support()
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -537,7 +558,7 @@ impl PlaylistPicker {
                                 cx.notify();
                             })),
                     )
-                    .children(rows)
+                    .when(row_count > 0, |list| list.child(rows))
                     .when_some(empty_line, |list, line| {
                         list.child(
                             div()

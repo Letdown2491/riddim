@@ -22,7 +22,6 @@
 //! [Soloist]: https://developer.spotify.com/documentation/soloist
 
 use std::{
-    io::Write as _,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
@@ -36,6 +35,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tar::Archive;
 use tokio::{
+    io::AsyncWriteExt as _,
     process::{Child, Command as ProcessCommand},
     sync::{mpsc, watch},
 };
@@ -44,7 +44,20 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 /// Soloist builds expire 90 days after their build date and exit with this
 /// code (per the official docs); a dead daemon must not be respawned forever.
 const EXPIRED_BUILD_EXIT_CODE: i32 = 10;
-const EXPIRED_BUILD_MESSAGE: &str = "the Spotify Soloist build has expired";
+
+/// The daemon exited with [`EXPIRED_BUILD_EXIT_CODE`]: its build is past
+/// Spotify's 90-day lifetime. A typed error, so the connection loop can tell
+/// it apart from other failures without matching on message text.
+#[derive(Debug)]
+struct ExpiredBuild;
+
+impl std::fmt::Display for ExpiredBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Spotify Soloist build has expired")
+    }
+}
+
+impl std::error::Error for ExpiredBuild {}
 /// How long to wait for the daemon to publish its WebSocket endpoint.
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Backoff bounds between WebSocket reconnect attempts.
@@ -64,6 +77,8 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// MiB; the cap stops a broken server (or a rerouted one) from streaming
 /// unbounded data onto disk before extraction is ever attempted.
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Where the daemon publishes its WebSocket address and port once it is up.
+const ENDPOINT_FILES: [&str; 2] = ["ws.addr", "ws.port"];
 
 /// A running Soloist daemon: either spawned by this process (owned, killed on
 /// drop) or adopted from a previous run that died without cleaning up.
@@ -96,10 +111,20 @@ impl Daemon {
             managed_binary,
             last_refresh: None,
         };
-        if daemon.endpoint_files().is_some() {
-            log::info!("soloist: adopting already-running daemon");
-            daemon.restrict_endpoint_files();
-            return Ok(daemon);
+        if let Some((addr, port)) = daemon.endpoint_files() {
+            // A daemon killed without cleanup (riddim replacing a session, a
+            // crash) leaves its endpoint files behind. Adopt only one that
+            // still answers.
+            if tokio::net::TcpStream::connect((addr.as_str(), port))
+                .await
+                .is_ok()
+            {
+                log::info!("soloist: adopting already-running daemon");
+                daemon.restrict_endpoint_files();
+                return Ok(daemon);
+            }
+            log::info!("soloist: clearing a dead daemon's endpoint files");
+            daemon.remove_endpoint_files();
         }
         daemon.spawn().await?;
         daemon.wait_for_endpoint().await?;
@@ -147,6 +172,12 @@ impl Daemon {
         Some((addr.trim().to_owned(), port.trim().parse().ok()?))
     }
 
+    fn remove_endpoint_files(&self) {
+        for name in ENDPOINT_FILES {
+            let _ = std::fs::remove_file(self.data_dir.join(name));
+        }
+    }
+
     async fn wait_for_endpoint(&mut self) -> Result<()> {
         let deadline = tokio::time::Instant::now() + ENDPOINT_TIMEOUT;
         loop {
@@ -179,7 +210,7 @@ impl Daemon {
     /// local users should not learn the port from them (the OS-assigned port
     /// is not a secret, but locking the files down is free).
     fn restrict_endpoint_files(&self) {
-        for name in ["ws.addr", "ws.port"] {
+        for name in ENDPOINT_FILES {
             let path = self.data_dir.join(name);
             if let Ok(metadata) = std::fs::metadata(&path) {
                 let mut permissions = metadata.permissions();
@@ -191,7 +222,7 @@ impl Daemon {
 
     fn exit_error(&self, status: std::process::ExitStatus) -> anyhow::Error {
         if status.code() == Some(EXPIRED_BUILD_EXIT_CODE) {
-            return anyhow!("{EXPIRED_BUILD_MESSAGE}");
+            return anyhow::Error::new(ExpiredBuild);
         }
         anyhow!("the Spotify Soloist daemon exited unexpectedly ({status})")
     }
@@ -233,8 +264,7 @@ impl Daemon {
             log::warn!("soloist: daemon died ({status}); respawning");
             self.child = None;
             // A stale endpoint pair would point at the dead daemon.
-            let _ = std::fs::remove_file(self.data_dir.join("ws.addr"));
-            let _ = std::fs::remove_file(self.data_dir.join("ws.port"));
+            self.remove_endpoint_files();
             self.spawn().await?;
             self.wait_for_endpoint().await?;
         } else if self.child.is_none() && self.endpoint_files().is_none() {
@@ -268,8 +298,7 @@ impl Daemon {
     /// connecting against them fails forever unless they are removed.
     async fn reset(&mut self) {
         self.stop();
-        let _ = std::fs::remove_file(self.data_dir.join("ws.addr"));
-        let _ = std::fs::remove_file(self.data_dir.join("ws.port"));
+        self.remove_endpoint_files();
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
@@ -309,18 +338,17 @@ impl Soloist {
         *self.connected.borrow()
     }
 
+    /// True until the connection task has exited for good: every handle
+    /// dropped, or an unrecoverable daemon failure. Brief WebSocket outages
+    /// do not count. The task reconnects those itself, with backoff.
+    pub fn is_running(&self) -> bool {
+        !self.commands.is_closed()
+    }
+
     pub fn command(&self, command: Command) {
         // A failed send means the connection task is gone; the watch already
         // reports the connection as lost.
         let _ = self.commands.send(command);
-    }
-}
-
-impl Drop for Soloist {
-    fn drop(&mut self) {
-        // Dropping the command channel ends the connection loop, whose
-        // Daemon drop kills the spawned process.
-        let _ = self.commands;
     }
 }
 
@@ -404,7 +432,7 @@ async fn connection_loop(
                     // can stream; pairing state is reported separately via
                     // auth_state events. An unpaired-but-running daemon must
                     // not trip the backend's respawn logic.
-                    let _ = connected.send(true);
+                    connected.send_if_modified(|live| !std::mem::replace(live, true));
                 };
                 let _ = connected.send(false);
                 match closed {
@@ -417,7 +445,7 @@ async fn connection_loop(
             }
             Err(error) => {
                 log::warn!("soloist: {error:#}");
-                if error.to_string().contains(EXPIRED_BUILD_MESSAGE) {
+                if error.chain().any(|cause| cause.is::<ExpiredBuild>()) {
                     // An expired build is recoverable while riddim manages
                     // the binary: fetch a fresh one and come right back.
                     match daemon.refresh_after_expiry().await {
@@ -1035,31 +1063,40 @@ async fn refresh_managed(managed: &Path) -> Result<()> {
     std::fs::create_dir_all(bin_dir)?;
     let archive_path = bin_dir.join("soloist.download");
     {
-        let mut archive_file =
-            std::fs::File::create(&archive_path).context("could not write the Soloist download")?;
+        // Async file I/O: this runs on the backend's runtime, and the archive
+        // is tens of MiB.
+        let mut archive_file = tokio::fs::File::create(&archive_path)
+            .await
+            .context("could not write the Soloist download")?;
         let mut received = 0u64;
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = &chunk.context("the Soloist download failed mid-transfer")?;
             received += chunk.len() as u64;
             if received > MAX_ARCHIVE_BYTES {
-                let _ = std::fs::remove_file(&archive_path);
+                drop(archive_file);
+                let _ = tokio::fs::remove_file(&archive_path).await;
                 return Err(anyhow!(
                     "the Soloist download exceeded the {MAX_ARCHIVE_BYTES}-byte limit"
                 ));
             }
-            archive_file.write_all(chunk)?;
+            archive_file.write_all(chunk).await?;
         }
+        archive_file.flush().await?;
     }
 
-    let staged = match extract_binary(&archive_path, managed) {
-        Ok(staged) => staged,
-        Err(error) => {
-            let _ = std::fs::remove_file(&archive_path);
-            return Err(error);
-        }
+    // Decompressing and unpacking is CPU-bound and blocking: keep it off the
+    // async workers.
+    let extraction = {
+        let archive_path = archive_path.clone();
+        let managed = managed.to_owned();
+        tokio::task::spawn_blocking(move || extract_binary(&archive_path, &managed))
+            .await
+            .context("the Soloist extraction task failed")
+            .and_then(|result| result)
     };
-    let _ = std::fs::remove_file(&archive_path);
+    let _ = tokio::fs::remove_file(&archive_path).await;
+    let staged = extraction?;
     if let Err(error) = smoke_check(&staged).await {
         let _ = std::fs::remove_file(&staged);
         return Err(error);
@@ -1097,11 +1134,14 @@ fn extract_binary(archive_path: &Path, dest: &Path) -> Result<PathBuf> {
         .context("the Soloist archive could not be unpacked")?
     {
         let mut entry = entry.context("the Soloist archive could not be unpacked")?;
-        if entry
-            .path()
-            .context("the Soloist archive has unreadable entry names")?
-            .file_name()
-            .is_some_and(|name| name == "soloist")
+        // Only a regular file. A symlink or hard link named `soloist` would
+        // point the chmod and the install at some other path.
+        if entry.header().entry_type().is_file()
+            && entry
+                .path()
+                .context("the Soloist archive has unreadable entry names")?
+                .file_name()
+                .is_some_and(|name| name == "soloist")
         {
             entry
                 .unpack(&staging)

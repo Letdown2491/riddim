@@ -12,17 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use keyring::Entry;
 use tokio::sync::mpsc;
 
-use crate::{credential_worker, soloist};
-
-const KEYCHAIN_SERVICE: &str = "io.github.Letdown2491.riddim";
-/// The service name before the app ID gained its capital; keys stored under
-/// it are adopted on first load so a rename does not orphan stored
-/// credentials.
-const KEYCHAIN_SERVICE_LEGACY: &str = "io.github.letdown2491.riddim";
-const KEYCHAIN_ACCOUNT_API_KEY: &str = "soloist-api-key";
+use crate::{credential_worker, credentials, soloist};
 
 /// The control surface the queue machine in `backend.rs` drives.
 #[derive(Debug, Clone, PartialEq)]
@@ -246,6 +238,12 @@ impl Playback {
     /// Connect session.
     pub fn is_connected(&self) -> bool {
         self.client.is_connected()
+    }
+
+    /// False once the daemon connection has given up for good. See
+    /// [`soloist::Soloist::is_running`].
+    pub fn is_running(&self) -> bool {
+        self.client.is_running()
     }
 }
 
@@ -596,54 +594,20 @@ fn emit(events: &mpsc::UnboundedSender<PlaybackEvent>, event: PlaybackEvent) {
 // ---------------------------------------------------------------------------
 // Keychain storage for the Soloist API key.
 
-fn api_key_entry() -> Result<Entry> {
-    Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_API_KEY).map_err(Into::into)
-}
-
-fn legacy_api_key_entry() -> Result<Entry> {
-    Entry::new(KEYCHAIN_SERVICE_LEGACY, KEYCHAIN_ACCOUNT_API_KEY).map_err(Into::into)
-}
-
 pub(crate) async fn save_soloist_api_key(api_key: String) -> Result<()> {
     let trimmed = api_key.trim().to_owned();
     if trimmed.is_empty() {
         return Err(anyhow!("the Soloist API key is empty"));
     }
-    credential_worker::run(move || api_key_entry()?.set_password(&trimmed).map_err(Into::into))
-        .await
+    credential_worker::run(move || credentials::SOLOIST_API_KEY.save(&trimmed)).await
 }
 
 pub(crate) async fn load_soloist_api_key() -> Result<Option<String>> {
-    if let Some(key) = credential_worker::run(|| read_key(api_key_entry()?)).await? {
-        return Ok(Some(key));
-    }
-    // The app ID has changed twice (dev.twoducks.riddim, then the lowercase
-    // io.github.letdown2491.riddim); a key stored under a previous service
-    // name is invisible to lookups under the current one. Adopt it rather
-    // than reporting the key missing.
-    if let Some(key) = credential_worker::run(|| read_key(legacy_api_key_entry()?)).await? {
-        save_soloist_api_key(key.clone()).await?;
-        log::info!("playback: adopted the Soloist API key stored under the previous service name");
-        return Ok(Some(key));
-    }
-    Ok(None)
-}
-
-fn read_key(entry: keyring::Entry) -> Result<Option<String>> {
-    match entry.get_password() {
-        Ok(key) if key.is_empty() => Ok(None),
-        Ok(key) => Ok(Some(key)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(anyhow!(error)),
-    }
+    credential_worker::run(|| credentials::SOLOIST_API_KEY.load()).await
 }
 
 pub(crate) async fn delete_soloist_api_key() -> Result<()> {
-    credential_worker::run(|| match api_key_entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(anyhow!(error)),
-    })
-    .await
+    credential_worker::run(|| credentials::SOLOIST_API_KEY.delete()).await
 }
 
 #[cfg(test)]

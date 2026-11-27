@@ -92,7 +92,7 @@ impl EventEmitter<PageEvent> for LibraryTracksPage {}
 
 impl LibraryTracksPage {
     pub(super) fn new(section: LibrarySection, cx: &mut Context<Self>) -> Self {
-        let tracks = cx.new(|cx| track_list::TrackList::new(cx));
+        let tracks = cx.new(track_list::TrackList::new);
         Self {
             section,
             library: services::AppServices::library(cx),

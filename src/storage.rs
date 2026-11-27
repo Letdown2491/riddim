@@ -79,8 +79,12 @@ impl Store {
 
     fn migrate(&self) -> Result<()> {
         self.connection.execute_batch(
+            // NORMAL is durable under WAL (a crash can lose only the last
+            // commits, never corrupt the file) and skips the fsync on every
+            // commit, which the 5-second position save would otherwise pay.
             "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;",
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
         )?;
         let version: u32 = self
             .connection
@@ -435,10 +439,15 @@ impl Store {
         for (position, item) in queue.iter().enumerate() {
             let position =
                 i64::try_from(position).context("queue position exceeds SQLite range")?;
-            transaction.execute(
-                "INSERT INTO queue (position, item_id, track_json) VALUES (?1, ?2, ?3)",
-                params![position, item.id, serde_json::to_string(&item.track)?],
-            )?;
+            transaction
+                .prepare_cached(
+                    "INSERT INTO queue (position, item_id, track_json) VALUES (?1, ?2, ?3)",
+                )?
+                .execute(params![
+                    position,
+                    item.id,
+                    serde_json::to_string(&item.track)?
+                ])?;
         }
         transaction.commit()?;
         Ok(())
@@ -471,6 +480,17 @@ impl Store {
             tracks.get(index).is_some(),
             "playback index is out of bounds"
         );
+        self.set_playback_state_json(&serde_json::to_string(tracks)?, index, position_ms)
+    }
+
+    /// [`Self::set_playback_state`] for a queue the caller already serialized
+    /// (and bounds-checked `index` against).
+    pub fn set_playback_state_json(
+        &self,
+        tracks_json: &str,
+        index: usize,
+        position_ms: u32,
+    ) -> Result<()> {
         let index = i64::try_from(index).context("playback index exceeds SQLite range")?;
         self.connection.execute(
             "INSERT INTO playback_state (id, tracks_json, current_index, position_ms, updated_at)
@@ -480,11 +500,7 @@ impl Store {
                  current_index = excluded.current_index,
                  position_ms = excluded.position_ms,
                  updated_at = excluded.updated_at",
-            params![
-                serde_json::to_string(tracks)?,
-                index,
-                i64::from(position_ms)
-            ],
+            params![tracks_json, index, i64::from(position_ms)],
         )?;
         Ok(())
     }
@@ -550,20 +566,22 @@ impl Store {
         {
             let position =
                 i64::try_from(position).context("liked-track position exceeds SQLite range")?;
-            transaction.execute(
-                "INSERT INTO liked_tracks_cache (position, track_json, refreshed_at)
-                 VALUES (?1, ?2, unixepoch())",
-                params![position, serde_json::to_string(track)?],
-            )?;
+            transaction
+                .prepare_cached(
+                    "INSERT INTO liked_tracks_cache (position, track_json, refreshed_at)
+                     VALUES (?1, ?2, unixepoch())",
+                )?
+                .execute(params![position, serde_json::to_string(track)?])?;
         }
         transaction.execute("DELETE FROM playlists_cache", [])?;
         for (position, playlist) in playlists.iter().enumerate() {
             let position =
                 i64::try_from(position).context("playlist position exceeds SQLite range")?;
-            transaction.execute(
-                "INSERT INTO playlists_cache (position, playlist_json) VALUES (?1, ?2)",
-                params![position, serde_json::to_string(playlist)?],
-            )?;
+            transaction
+                .prepare_cached(
+                    "INSERT INTO playlists_cache (position, playlist_json) VALUES (?1, ?2)",
+                )?
+                .execute(params![position, serde_json::to_string(playlist)?])?;
         }
         match fingerprint {
             Some(fingerprint) => transaction.execute(

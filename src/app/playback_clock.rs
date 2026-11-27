@@ -11,15 +11,15 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Playback position as the interface should show it.
 ///
-/// The backend reports every 250ms and applies seeks only after a round trip,
+/// The backend reports every 500ms and applies seeks only after a round trip,
 /// so mirroring the last report lets a report sampled before a seek undo it.
 /// This owns the clock instead: it holds an anchor, extrapolates from it, and
 /// accepts reports only once they agree with what was asked for.
 ///
-/// Extrapolation keeps the position monotone and correct between reports; it
+/// Extrapolation keeps the position monotone and correct between reports. It
 /// does not make the bar move more smoothly, because nothing in the app repaints
 /// between backend events. At 340px for a three-minute track a report is worth
-/// half a pixel, so there is nothing to smooth.
+/// about a pixel, so there is nothing to smooth.
 pub(super) struct PlaybackClock {
     anchor_ms: u32,
     anchor_at: Instant,
