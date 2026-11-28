@@ -92,13 +92,15 @@ jobs:
             "bundles/riddim-${{ steps.ver.outputs.version }}-${{ matrix.arch }}.flatpak" \
             "$APP_ID" stable
 
-      - name: Attach to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
-            --generate-notes --verify-tag 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" bundles/*.flatpak --clobber
+      - name: Stage the bundle as an artifact
+        # Consumed by the smoke job (which installs and launches the
+        # x86_64 bundle) and by the publish job, which attaches it to
+        # the GitHub release only after that launch has survived.
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.arch }}
+          path: bundles/*.flatpak
+          retention-days: 1
 
       - name: Save the staged tree for the publish job
         # flatpak-builder leaves the app tree staged exactly as a
@@ -115,10 +117,60 @@ jobs:
           path: app-tree.tar.gz
           retention-days: 1
 
-  orchard:
+  smoke:
     needs: flatpak
+    # Installs the just-built bundle and launches it under Xvfb with
+    # lavapipe (a CPU Vulkan driver), the closest a runner gets to a
+    # first launch: GPUI must come up and the window must survive —
+    # setup screen or main window, either paints. Setup here is
+    # deliberately bare: no keyring service, no audio, no Spotify
+    # credentials, so anything that hard-crashes at boot shows up
+    # before the publish step below runs.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: bundles
+
+      - name: Install flatpak, Xvfb, and a software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flatpak xvfb mesa-vulkan-drivers
+          flatpak --user remote-add --if-not-exists flathub \
+            https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install -y --noninteractive flathub \
+            org.freedesktop.Platform//25.08
+
+      - name: Install the bundle
+        # Exactly the x86_64 bundle: the runner is x86_64, and flatpak
+        # would rightly refuse the aarch64 one.
+        run: |
+          ls -l bundles/
+          flatpak --user install --or-update --noninteractive \
+            bundles/riddim-*-linux-x86_64.flatpak
+          flatpak --user info io.github.Letdown2491.riddim
+
+      - name: Launch under Xvfb and keep it alive for 30 seconds
+        # timeout's 124 means riddim was still running when the axe
+        # fell: that is the pass. Any earlier exit is a crash.
+        run: |
+          set +e
+          timeout --signal=INT 30 xvfb-run -a -s "-screen 0 1280x800x24" \
+            flatpak run io.github.Letdown2491.riddim 2>&1 | tail -40
+          code=${PIPESTATUS[0]}
+          case $code in
+            124) echo "riddim survived the smoke window";;
+            *) echo "::error::riddim exited after $code (wanted 124 = still running)"; exit 1;;
+          esac
+
+  orchard:
+    needs: [flatpak, smoke]
     # needs holds the publish for the whole build matrix: a failed arch
-    # publishes nothing, which is the right shape for a release
+    # publishes nothing, which is the right shape for a release. The smoke
+    # test joins it: a bundle that will not launch must not reach the store.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -144,6 +196,25 @@ jobs:
         with:
           pattern: app-tree-*
           path: trees
+
+      - name: Download the built bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: bundles
+
+      - name: Attach the bundles to the release
+        # Deliberately after the smoke gate: the release page only ever
+        # offers a bundle the smoke job has installed and launched. The
+        # `|| true` on create stays so a re-run finds the release
+        # already there instead of failing.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+            --generate-notes --verify-tag 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" bundles/*.flatpak --clobber
 
       - name: Prepare both trees (no key, no network)
         # one prepare per arch, from that arch's staged tree; --arch also

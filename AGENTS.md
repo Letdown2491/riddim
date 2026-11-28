@@ -9,7 +9,9 @@ volumes for incremental builds, and installs the built binary to
 `~/.local/bin/riddim` on `build`. Set `SPOTIFY_CLIENT_ID` on the host to skip
 the setup screen at launch.
 
-CI runs all four; run them before committing:
+CI runs the checks (fmt --check, clippy, test) on every push and PR via
+`.github/workflows/ci.yml`; releases additionally build the flatpak, smoke
+it, and publish it. Run them before committing:
 
 ```bash
 ./scripts/build.sh build

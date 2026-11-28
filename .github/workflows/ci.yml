@@ -1,0 +1,61 @@
+# CI on every push and PR: the same checks ./scripts/build.sh runs locally
+# (fmt --all --check, clippy --all-targets, test), on a stock GitHub runner.
+# Releases build the flatpak; this job only needs to compile and test, so
+# the native dependencies are the Ubuntu names for what
+# containers/riddim-dev.containerfile installs on the Fedora side (GPUI's
+# set: fontconfig, freetype, xkbcommon + its X11 glue, Wayland, xcb,
+# Vulkan headers). No OpenSSL and no ALSA: TLS is rustls everywhere and
+# playback lives in the Soloist daemon, not in this process.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GPUI's native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev
+
+      # Installs the toolchain pinned in rust-toolchain.toml (1.97.1,
+      # with rustfmt and clippy).
+      - uses: actions-rust-lang/setup-rust-toolchain@v3
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets
+
+      - name: Test
+        run: cargo test
