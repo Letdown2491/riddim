@@ -44,11 +44,25 @@ cargo vendor vendor
 ```
 flatpak run --user --command=sh org.flatpak.Builder -c \
   'XDG_DATA_HOME="$HOME/.local/share" exec flatpak-builder \
-    --user --install --force-clean self/tree \
+    --force-clean --repo=self/repo self/tree \
     self/packaging/io.github.Letdown2491.riddim.yml'
+
+# once: register the local repo
+flatpak --user remote-add --if-not-exists --no-gpg-verify --no-enumerate \
+  riddim-local "file://$PWD/self/repo"
+
+flatpak --user install --reinstall --noninteractive \
+  riddim-local io.github.Letdown2491.riddim
 
 flatpak run io.github.Letdown2491.riddim
 ```
+
+The Builder sandbox only builds, into `self/repo`. The host's own `flatpak`
+does the install. Do not pass `--install` to the sandboxed flatpak-builder:
+the sandbox's `flatpak` would do the install and write its own path
+(`/app/bin/flatpak`) into the exported desktop entry. That path does not
+exist on the host, so launching from the application menu fails silently,
+while `flatpak run` from a terminal still works.
 
 The `XDG_DATA_HOME` override matters when the SDK is installed per user.
 flatpak-builder looks runtimes up by running `flatpak` on the host, and that
@@ -57,7 +71,7 @@ call inherits the sandbox's `XDG_DATA_HOME`
 empty directory, so only system runtimes are found and the build fails with
 "Unable to find sdk". `flatpak run --env=` cannot override the variable,
 because flatpak forces it for apps. Setting it inside the sandbox, as above,
-works, and it also makes `--install --user` land where the app is installed.
+works.
 
 Inside the sandbox the app keeps its state under
 `~/.var/app/io.github.Letdown2491.riddim/` (flatpak's sandboxed HOME), one
