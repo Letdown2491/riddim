@@ -1309,25 +1309,31 @@ mod tests {
 
     #[test]
     fn scrubbing_a_real_child_hides_its_argument() {
-        let mut child = std::process::Command::new("sleep")
-            .args(["30", "secret-token-for-test"])
+        // GNU sleep would sum its arguments (the secret reads as a time
+        // interval and the child dies at once), so the stand-in is grep:
+        // it takes the secret as a plain operand and blocks on a pipe we
+        // hold open, which stands in for the daemon's lifetime.
+        let mut child = std::process::Command::new("grep")
+            .args(["--invert-match", "-e", "secret-token-for-test"])
+            .stdin(std::process::Stdio::piped())
             .spawn()
-            .expect("spawn sleep");
+            .expect("spawn grep");
         let pid = child.id();
         // Until the child execs, its arguments are still the test runner's.
         let exec_deadline = Instant::now() + Duration::from_secs(5);
         while !std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|cmdline| cmdline.starts_with(b"sleep\0"))
+            .is_ok_and(|cmdline| cmdline.starts_with(b"grep\0"))
         {
-            assert!(Instant::now() < exec_deadline, "sleep never started");
+            assert!(Instant::now() < exec_deadline, "grep never started");
             std::thread::yield_now();
         }
         scrub_argument(pid, "secret-token-for-test").expect("scrub");
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
         let _ = child.kill();
         let _ = child.wait();
+        drop(child); // closes the stdin pipe once grep is gone
         let expected = format!(
-            "sleep\x0030\0{}\0",
+            "grep\0--invert-match\0-e\0{}\0",
             "*".repeat("secret-token-for-test".len())
         );
         assert_eq!(cmdline, expected.as_bytes());
